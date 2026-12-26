@@ -1,0 +1,28 @@
+name: Cat validation
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  validation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
+      - name: Validate manifests, examples and tracked files
+        run: |
+          python3 -m compileall -q cli patchs tests
+          python3 -m cli validate
+          python3 tests/check_repository.py
+          git diff-tree --root -r --check HEAD
+      - name: Run focused tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Check pinned upstream files and patch anchors
+        run: python3 -m tests.upstream_check

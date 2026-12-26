@@ -1,0 +1,24 @@
+{
+  "server": {
+    "host": null,
+    "port": 30001,
+    "dc_id": 2,
+    "rsa_public_key_file": "server_rsa_public_key.pem",
+    "rsa_sha256": null
+  },
+  "app": {
+    "name": "Cat",
+    "bundle_id": null,
+    "team_id": null,
+    "api_id": null,
+    "api_hash": null,
+    "url_scheme": null,
+    "appstore_id": null,
+    "logo_file": "logo.png"
+  },
+  "localization": {
+    "default_language": "fa",
+    "default_direction": "rtl",
+    "strings_file": "fa.strings"
+  }
+}

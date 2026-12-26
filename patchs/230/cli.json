@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "layer": 230,
+  "status": "reference",
+  "upstream": {
+    "repository": "https://github.com/TelegramMessenger/Telegram-iOS.git",
+    "tag": "release-13.0.0",
+    "commit": "f1dd7a2dbd02cbbf513e75d5695d8d36d1cf5838"
+  },
+  "versions": {
+    "app": "13.0",
+    "xcode": "26.6",
+    "deploy_xcode": "26.2",
+    "bazel": "9.2.0:dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6",
+    "macos": "26"
+  },
+  "blobs": {
+    "submodules/TelegramCore/Sources/State/Serialization.swift": "b2acc9129d6c803b32a42c5aff660d7ccfda70e1",
+    "submodules/TelegramApi/BUILD": "af514b050bb9bfe883045394f59bf4f390afeda4",
+    "submodules/TelegramApi/Sources/Api0.swift": "3fca6d28d0b3d38c205ce86271edf819bc96087d"
+  },
+  "modes": [],
+  "steps": []
+}

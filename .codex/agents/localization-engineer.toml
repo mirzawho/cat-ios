@@ -1,0 +1,3 @@
+name = "localization_engineer"
+description = "Cat iOS localization-engineer for scoped engineering tasks."
+developer_instructions = "Read AGENTS.md and .agents/agents/localization-engineer.md before acting. Follow that role and its skill. Stay within the delegated issue."

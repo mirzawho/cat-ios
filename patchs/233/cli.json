@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "layer": 233,
+  "status": "unverified",
+  "upstream": {
+    "repository": "https://github.com/TelegramMessenger/Telegram-iOS.git",
+    "tag": "release-13.2",
+    "commit": "24638bc69bd083981b178dd1e7f921eebbf7fc46"
+  },
+  "versions": {
+    "app": "13.2",
+    "xcode": "27.1",
+    "deploy_xcode": "27.1",
+    "bazel": "9.2.0:dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6",
+    "macos": "27"
+  },
+  "blobs": {
+    "submodules/TelegramCore/Sources/State/Serialization.swift": "79112b09b5402e01311cbb00210a322c91794795",
+    "submodules/TelegramApi/BUILD": "bd19b811ae883ad2bf1a9e2f0cc80c35ca2b43d6",
+    "submodules/TelegramApi/swift_scheme.tl": "896c1c6a910edeaaa39811db5a53e3cb8d184581",
+    "Telegram/Telegram-iOS/en.lproj/Localizable.strings": "0c6e4e28f1044d4a465d64d2a1f4f0a5bfe31036",
+    "Telegram/BUILD": "1ac8279be2af1bd446ec42b1ab46622b49498bdf",
+    "Telegram/Telegram-iOS/en.lproj/InfoPlist.strings": "e77338c5d5295d4d773285132d139e4c7c0a0f7e",
+    "Telegram/Telegram-iOS/Telegram.icon/icon.json": "b1143f6343b9d5df3a2f8d33cc6f63b4a2567edd",
+    "Telegram/Telegram-iOS/Telegram.icon/Assets/Oval.svg": "c3e47858d3a0ca9702249509d0e3f87112b7fa62",
+    "Telegram/Telegram-iOS/Telegram.icon/Assets/Plane.svg": "e475bcfde7ee3a1f4c6d799d430bbc24b56c66fa",
+    "submodules/TelegramCore/Sources/State/ManagedConfigurationUpdates.swift": "23c298d2f706359ff3d57c90b1d7085ad0e3ec15",
+    "submodules/TelegramCore/Sources/Account/Account.swift": "510cb791803236ef8b530fee856b569bbc22d814",
+    "submodules/TelegramCore/Sources/Network/Network.swift": "d0a36f610d35fbb06435168a83d04ac4ccb9455b",
+    "submodules/TelegramCore/Sources/State/ManagedLocalizationUpdatesOperations.swift": "8595dc7584b195240b29f8796e5f997ce8094d6c",
+    "submodules/MtProtoKit/Sources/MTContext.m": "91d362c64f8a027c24cf38e7413621fda5d030e9",
+    "submodules/MtProtoKit/Sources/MTTcpConnection.m": "6b9bc4d2bab5327de3377d8d05b47070ce75a7d2",
+    "submodules/MtProtoKit/Sources/MTDiscoverConnectionSignals.m": "e885caeef302f5f82d7a103bea032ad204f5e635",
+    "submodules/MtProtoKit/Sources/MTDatacenterAuthMessageService.m": "7684c21b790c9eee1799528bc94782a5877aad2d",
+    "submodules/TelegramPresentationData/Sources/DefaultPresentationStrings.swift": "b43875257493b42f83ff5fc7919231492ab998ba",
+    "submodules/AuthorizationUI/Sources/AuthorizationSequenceSplashController.swift": "c4332216d02c5db78f5a0bd38efb97b596c1451f",
+    "submodules/AuthorizationUI/Sources/AuthorizationSequencePhoneEntryControllerNode.swift": "47bf5e3cff258a00c071f7f255140fd790ec9d8a",
+    "submodules/TelegramUI/Components/Chat/ChatTextInputPanelNode/Sources/ChatTextInputPanelNode.swift": "834a34c72b92e8d86e2d67a11bf7c5ec109826d0",
+    "submodules/RMIntro/Sources/platform/ios/RMIntroViewController.m": "3e85277af2fd7cbdf772c12d2dc816fb28ecc076",
+    "build-system/Make/Make.py": "08b05aef860f032d9d298e96cb28c5ad5a97eb08",
+    "versions.json": "01ad887a3eb867ece3a4a0127062e92291e4254c",
+    "submodules/TelegramCore/Sources/TelegramEngine/Localization/Localizations.swift": "20d0d1c9922749aa724f959c24ec219aaaf50cda",
+    "submodules/AuthorizationUI/Sources/AuthorizationSequenceController.swift": "d3c142b279f3ac990c2a3083536c79d51fa30993",
+    "submodules/MTProtoRustEngine/Sources/MTProtoRustEngine/RustNetworkEngine.swift": "578a79e7f8cb78b7d050f7f6b81f7ccb90e9eeef",
+    "build-system/Make/BuildConfiguration.py": "d7354475d561d549d9f194ac28e7fc870c8eb2e7",
+    "build-system/Make/BuildEnvironment.py": "2cb64aae7be55f6d62e98e49936ffdc37c5807d1",
+    "build-system/Make/BazelLocation.py": "fdc944ac77cc00e77d0dbc848e86b7e0d663a424",
+    "build-system/template_minimal_development_configuration.json": "3ad41e374834f38d6bf45b06ba684ab2a0f5a36e",
+    "build-system/GenerateStrings/GenerateStrings.py": "e10ff2b8a797200c6027b3310f66f5cf61000d4c",
+    "Telegram/NotificationService/Sources/NotificationService.swift": "5c7a99fadde3182a94b5bedcb38986388e70ce53",
+    "submodules/TelegramPresentationData/Sources/PresentationData.swift": "97e348d0ff74846223a56717da0a56ebf0fe8754",
+    "submodules/MtProtoKit/Sources/MTBackupAddressSignals.m": "fd24a11fdc3fe04cdcf7ec531c065e0ad1038273",
+    "submodules/TelegramUI/Sources/AppDelegate.swift": "cf304286a75dcd1d352e6ef39f427548a4be0106",
+    ".gitmodules": "ea7781a0d18550ae149812a38d0477b37576996e"
+  },
+  "modes": [
+    "development",
+    "release"
+  ],
+  "steps": [
+    {
+      "id": "server",
+      "title": "Pin single Cat DC and RSA key",
+      "required": true,
+      "default": true,
+      "requires": [],
+      "inputs": [
+        "server.host",
+        "server.port",
+        "server.dc_id",
+        "server.rsa_public_key_file",
+        "server.rsa_sha256"
+      ],
+      "script": "steps/server.py"
+    },
+    {
+      "id": "identity",
+      "title": "Configure Cat bundle and API identity",
+      "required": true,
+      "default": true,
+      "requires": [],
+      "inputs": [
+        "app.bundle_id",
+        "app.team_id",
+        "app.url_scheme",
+        "app.api_id",
+        "app.api_hash"
+      ],
+      "script": "steps/identity.py"
+    },
+    {
+      "id": "name",
+      "title": "Set bundle display names",
+      "required": false,
+      "default": true,
+      "requires": [
+        "identity"
+      ],
+      "inputs": [
+        "app.name"
+      ],
+      "script": "steps/name.py"
+    },
+    {
+      "id": "logo",
+      "title": "Replace Icon Composer art",
+      "required": false,
+      "default": true,
+      "requires": [
+        "identity"
+      ],
+      "inputs": [
+        "app.logo_file"
+      ],
+      "script": "steps/logo.py"
+    },
+    {
+      "id": "localization",
+      "title": "Bundle Persian and protect initial language",
+      "required": false,
+      "default": true,
+      "requires": [
+        "name"
+      ],
+      "inputs": [
+        "localization.strings_file",
+        "localization.default_language"
+      ],
+      "script": "steps/localization.py"
+    },
+    {
+      "id": "rtl",
+      "title": "Set Persian text direction on selected controls",
+      "required": false,
+      "default": true,
+      "requires": [
+        "localization"
+      ],
+      "inputs": [
+        "localization.default_direction"
+      ],
+      "script": "steps/rtl.py"
+    }
+  ]
+}
