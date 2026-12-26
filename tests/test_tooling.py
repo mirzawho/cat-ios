@@ -126,8 +126,15 @@ class Tooling(unittest.TestCase):
         git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
         git("tag", self.data["upstream"]["tag"])
         self.data["upstream"]["commit"] = git("rev-parse", "HEAD")
+        workspace.command(["git", "init", "--object-format=sha1", "-b", "main"], self.root)
+        (self.root / ".gitmodules").write_text(
+            f'[submodule "Telegram-iOS"]\n\tpath = Telegram-iOS\n\turl = {manifest.REPOSITORY}\n')
+        workspace.git(self.root, "update-index", "--add", "--cacheinfo",
+                      f"160000,{self.data['upstream']['commit']},Telegram-iOS")
+        workspace.git(self.root, "submodule", "absorbgitdirs")
+        self.assertTrue((ref / ".git").is_file())
         (ref / "versions.json").write_text("owner edit")
-        with patch.object(workspace, "ROOT", self.root):
+        with patch.object(workspace, "ROOT", self.root), patch.object(workspace, "load", return_value=self.data):
             for name in ("first", "second"):
                 dest = self.root / name
                 workspace.checkout(self.data, dest)
@@ -139,6 +146,10 @@ class Tooling(unittest.TestCase):
             self.data["layer"] = 234
             with self.assertRaisesRegex(Error, "currentLayer"):
                 workspace.checkout(self.data, self.root / "wrong")
+            self.assertEqual(git("rev-parse", "HEAD"), self.data["upstream"]["commit"])
+            self.data["upstream"]["commit"] = "0" * 40
+            with self.assertRaisesRegex(Error, "gitlink"):
+                workspace.canonical_submodule()
 
     def test_translation_format_and_deltas(self):
         path = self.root / "text.strings"

@@ -8,9 +8,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .config import digest
-from .manifest import Error, ROOT, SERIALIZATION, read_json, require, safe_path
+from .manifest import Error, REPOSITORY, ROOT, SERIALIZATION, load, read_json, require, safe_path
 
 WORK = ROOT / ".work"
+DEFAULT_LAYER = 233
 
 
 def command(args, cwd=ROOT):
@@ -58,26 +59,44 @@ def verify_layer(source, layer):
     require(found == [str(layer)], f"Expected currentLayer() = {layer}, got {found}")
 
 
+def canonical_submodule():
+    """Validate the parent pin even when the submodule has not been initialized."""
+    path = safe_path(ROOT, "Telegram-iOS")
+    pin = load(DEFAULT_LAYER)["upstream"]["commit"]
+    expected = f"160000 {pin} 0\tTelegram-iOS"
+    require(git(ROOT, "ls-files", "--stage", "--", "Telegram-iOS") == expected,
+            "Telegram-iOS gitlink must match the default layer manifest")
+    modules = git(ROOT, "config", "--file", ".gitmodules", "--list").splitlines()
+    require(sorted(modules) == ["submodule.Telegram-iOS.path=Telegram-iOS",
+                                f"submodule.Telegram-iOS.url={REPOSITORY}"],
+            "Unexpected .gitmodules configuration")
+    if not (path / ".git").exists():
+        require(not path.exists() or not any(path.iterdir()), "Telegram-iOS contains an unregistered tree")
+        return None
+    require(git(path, "remote", "get-url", "origin") == REPOSITORY, "Untrusted submodule origin")
+    require(git(path, "rev-parse", "HEAD") == pin, "Telegram-iOS HEAD differs from the gitlink")
+    return path
+
+
 def checkout(data, source, submodules=True):
     ref = data["upstream"]
-    reference = safe_path(ROOT, "Telegram-iOS")
-    if reference.exists() and not (reference / ".git").is_dir():
-        reference = safe_path(WORK, "upstream.git")
-    elif reference.exists() and not git(reference, "tag", "-l", ref["tag"]):
-        reference = safe_path(WORK, "upstream.git")
-    if not reference.exists():
-        git(ROOT, "clone", "--bare", "--depth=1", "--branch", ref["tag"],
-            ref["repository"], str(reference))
-    require(git(reference, "remote", "get-url", "origin") == ref["repository"],
-            "Untrusted reference origin")
-    tag = f"refs/tags/{ref['tag']}"
-    if not git(reference, "tag", "-l", ref["tag"]):
-        require(reference == WORK / "upstream.git" or (reference / "HEAD").is_file(), "Missing reference tag")
-        git(reference, "fetch", "--no-tags", "--depth=1", "origin", f"{tag}:{tag}")
-    require(git(reference, "rev-parse", f"{tag}^{{commit}}") == ref["commit"], "Upstream tag moved")
     require(not source.exists(), "Source directory already exists")
+    reference = canonical_submodule()
+    tag = f"refs/tags/{ref['tag']}"
+    if reference is None or (data["layer"] != DEFAULT_LAYER and not git(reference, "tag", "-l", ref["tag"])):
+        reference = safe_path(WORK, "upstream.git")
+        if not reference.exists():
+            git(ROOT, "clone", "--bare", "--depth=1", "--branch", ref["tag"],
+                ref["repository"], str(reference))
+        require(git(reference, "remote", "get-url", "origin") == ref["repository"],
+                "Untrusted reference origin")
+        if not git(reference, "tag", "-l", ref["tag"]):
+            git(reference, "fetch", "--no-tags", "--depth=1", "origin", f"{tag}:{tag}")
     command(["git", "clone", "--no-checkout", "--no-hardlinks", "--local", str(reference), str(source)])
     git(source, "remote", "set-url", "origin", ref["repository"])
+    if not git(source, "tag", "-l", ref["tag"]):
+        git(source, "fetch", "--no-tags", "--depth=1", "origin", f"{tag}:{tag}")
+    require(git(source, "rev-parse", f"{tag}^{{commit}}") == ref["commit"], "Upstream tag moved")
     git(source, "checkout", "--detach", ref["commit"])
     check_source(source, data)
     if submodules:

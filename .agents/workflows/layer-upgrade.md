@@ -1,3 +1,5 @@
 # layer-upgrade
 
 Use the upstream-layer-resolution skill. Find the exact layer by reading serialization across tags and commits. Record schema, generated code and versions. Copy patchs/233 to the new number, update cli.json and set unverified. Review every affected path against both revisions. Adapt anchors, run focused tests and compare catalogs with translations --previous PATH. Prepare a clean checkout and build on an approved runner. Record build-verified only after IPA checks, runtime-verified after staging and screen acceptance. Keep the earlier layer intact.
+
+Keep the canonical Gitlink fixed while evaluating another layer. For an approved default change, first confirm a clean submodule, fetch the reviewed release tag and verify its peeled SHA against the new manifest. Check out that exact SHA detached in Telegram-iOS/, then initialize its nested dependencies recursively. Update DEFAULT_LAYER in cli/workspace.py and stage the new manifest, default and Gitlink together. Run python3 -m cli validate and inspect git diff --cached --submodule=short. Preserve .gitmodules without a branch setting.

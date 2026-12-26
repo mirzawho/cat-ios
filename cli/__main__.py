@@ -101,6 +101,7 @@ def run(args):
         list_layers()
         return
     if action == "validate":
+        workspace.canonical_submodule()
         example = config.read(config.EXAMPLE)
         for data in list_layers():
             for step in data["steps"]:

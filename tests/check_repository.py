@@ -11,8 +11,12 @@ SECRET = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|gh[pousr]_[A-Za-z0-9]{
 
 
 def main():
-    names = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
-    for name in filter(None, names):
+    entries = subprocess.check_output(["git", "ls-files", "--stage", "-z"]).decode().split("\0")
+    for entry in filter(None, entries):
+        metadata, name = entry.split("\t", 1)
+        if name == "Telegram-iOS" and metadata.startswith("160000 "):
+            # The parent tracks a commit, not the files inside this directory.
+            continue
         path = Path(name)
         if (BLOCKED.search(name) or path.is_symlink() or
                 (name.startswith("config/") and name != "config/config.example.json") or

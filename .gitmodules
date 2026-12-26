@@ -1,0 +1,3 @@
+[submodule "Telegram-iOS"]
+	path = Telegram-iOS
+	url = https://github.com/TelegramMessenger/Telegram-iOS.git
