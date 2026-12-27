@@ -212,9 +212,8 @@ class Configuration(unittest.TestCase):
     def test_unsigned_doctor_checks_toolchain_without_signing(self):
         args = __main__.parser().parse_args(["doctor", "--layer", "233", "--mode", "unsigned",
                                             "--env-file", str(config.EXAMPLE)])
-        with patch("cli.workspace.toolchain", return_value=(None, {"macos": "27"}, ["Missing Xcode"])), \
-                patch("cli.workspace.canonical_submodule", return_value=self.root), \
-                patch("cli.workspace.check_source"), patch("cli.workspace.git", return_value=""), \
+        with patch("cli.workspace.toolchain", return_value=(workspace.WORK / "bazel", {"macos": "27"}, ["Missing Xcode"])), \
+                patch("cli.workspace.source_state", return_value=("ready", 12)), \
                 patch("cli.verification.signing_identities") as identities, \
                 patch("cli.__main__.show") as show, self.assertRaisesRegex(Error, "prerequisites"):
             __main__.run(args)
@@ -231,7 +230,9 @@ class Configuration(unittest.TestCase):
         inputs = config.inputs(steps, config.EXAMPLE, environ={**self.env, "CAT_APP_TEAM_ID": ""},
                                asset_root=self.root, mode="unsigned")
 
-        def fail(args, source, folder, product, info):
+        def fail(args, source, folder, product, info, *, developer_dir):
+            self.assertEqual(developer_dir, "/fixture/Developer")
+            self.assertIn("--overrideXcodeVersion", args)
             self.assertIn("--xcodeManagedCodesigning", args)
             self.assertNotIn("--codesigningInformationPath", args)
             settings = Path(args[args.index("--configurationPath") + 1])
@@ -240,14 +241,15 @@ class Configuration(unittest.TestCase):
             return 7
 
         with patch.object(builder, "ROOT", self.root), patch.object(workspace, "WORK", work), \
-                patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), \
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "false", "CI": "false"}), \
                 patch("cli.workspace.git", side_effect=["", "a" * 40]), \
-                patch("cli.workspace.toolchain", return_value=("bazel", {}, [])), \
+                patch("cli.workspace.toolchain", return_value=("bazel", {"developer_dir": "/fixture/Developer",
+                      "xcode": "27.3", "experimental": True}, [])), \
                 patch("cli.workspace.checkout", side_effect=lambda data, source: source.mkdir()), \
                 patch("cli.workspace.verify_layer"), patch("cli.patches.apply") as apply, \
                 patch("cli.verification.check_profiles") as profiles, patch("cli.verification.signature") as sign, \
                 patch("cli.diagnostics.run", side_effect=fail), self.assertRaisesRegex(Error, "Make.py failed"):
-            builder.build(self.data, steps, inputs, "unsigned", 1, None, "run")
+            builder.build(self.data, steps, inputs, "unsigned", 1, None, "run", allow=True)
         self.assertEqual(apply.call_args.kwargs["mode"], "unsigned")
         profiles.assert_not_called()
         sign.assert_not_called()
@@ -256,6 +258,9 @@ class Configuration(unittest.TestCase):
         self.assertEqual((info["stage"], info["exit_code"]), ("analysis", 7))
         self.assertFalse(info["signature_verified"])
         self.assertFalse(info["package_verified"])
+        self.assertEqual(info["toolchain"]["expected_xcode"], self.data["versions"]["xcode"])
+        self.assertTrue(info["toolchain"]["experimental"])
+        self.assertNotIn("/fixture/Developer", json.dumps(info))
         self.assertNotIn(self.env["CAT_APP_API_HASH"], json.dumps(info))
 
     def test_security_argument_serialization_and_limits(self):
@@ -296,6 +301,8 @@ class Configuration(unittest.TestCase):
         steps = manifest.device_plan(self.data)
 
         def make(args, **kwargs):
+            self.assertEqual(kwargs["env"]["DEVELOPER_DIR"], "/fixture/Developer")
+            self.assertNotIn("--overrideXcodeVersion", args)
             path = Path(args[args.index("--configurationPath") + 1])
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(path.read_text())["api_hash"], self.env["CAT_APP_API_HASH"])
@@ -321,7 +328,8 @@ class Configuration(unittest.TestCase):
             with patch.object(builder, "ROOT", self.root), patch.object(workspace, "WORK", work), \
                     patch("cli.workspace.git", side_effect=["", "head"]), \
                     patch("cli.workspace.checkout", side_effect=lambda data, source: source.mkdir()), \
-                    patch("cli.workspace.toolchain", return_value=("bazel", {}, [])), \
+                    patch("cli.workspace.toolchain", return_value=("bazel", {"developer_dir": "/fixture/Developer",
+                          "experimental": False}, [])), \
                     patch("cli.workspace.verify_layer"), patch("cli.verification.check_profiles"), \
                     patch("cli.patches.apply", return_value=[]), patch("cli.diagnostics.subprocess.Popen", side_effect=make), \
                     patch("cli.workspace.command", side_effect=Error("shutdown failed")), \

@@ -10,21 +10,24 @@ The release tag was resolved through GitHub and checked against Serialization.cu
 
 ## Operator guide
 
-Clone the project and its nested dependencies, or initialize them in an existing checkout.
+Install Git and Python 3.9 or newer, then clone the project. On a fresh Mac, run xcode-select --install if Git is missing. See [bootstrap and recovery](docs/build.md#local-development).
 
 ```sh
-git clone --recurse-submodules https://github.com/mirzawho/cat-ios.git
+git clone https://github.com/mirzawho/cat-ios.git
 cd cat-ios
 ```
 
 ```sh
-git submodule update --init --recursive
-git submodule status --recursive
+python3 -m cli setup --layer 233 --dry-run
+python3 -m cli setup --layer 233
+python3 -m cli doctor --layer 233 --mode unsigned
 ```
+
+Setup inventories tools and prepares missing pinned dependencies without product inputs. Dry-run reports proposed actions. The interactive command asks before downloads or installation. Non-interactive setup reuses existing tools and accepts --allow-downloads for pinned Git and Bazel downloads. It never installs Xcode or Homebrew. Use --xcode-path for a custom Xcode or --xcode-archive for interactive installation from an official archive. See [toolchain selection and experimental overrides](docs/build.md#toolchain).
 
 The parent Gitlink pins Telegram-iOS/ to the layer 233 commit. It has no tracking branch. Keep the submodule pristine. The manifests in patchs/<layer>/cli.json select exact upstream revisions and the ordered Cat steps. A layer request never switches the canonical checkout.
 
-Use Python 3.9+ and Git on macOS or Linux for tooling. Device builds require Apple Silicon, macOS 27, Xcode 27.1 and the pinned Bazel 9.2.0. Run from this directory.
+Use Python 3.9+ and Git on macOS or Linux for tooling. Device builds require Apple Silicon and the tool versions in the layer manifest. Run from this directory.
 
 ```sh
 python3 -m cli
@@ -37,7 +40,7 @@ python3 -m cli doctor --layer 233
 python3 -m cli prepare --layer 233
 ```
 
-The interactive menu reads cli.json. Plan is read-only and prints a redacted summary and missing inputs. Doctor checks the source, tools, available resources, key, assets and signing prerequisites. Pass `--signing /path/to/signing` to check development profiles. Missing prerequisites return a failed readiness check. Preparation only needs the selected inputs and source tools. Exit codes are 0 for success, 1 for a failed check, 2 for invalid CLI syntax and 130 for cancellation.
+The interactive menu reads cli.json. Setup prepares tools, doctor reports readiness, prepare applies patches to an isolated checkout, and build compiles and packages the product. Plan is read-only and prints a redacted summary and missing inputs. Doctor checks the source, tools, available resources, key, assets and signing prerequisites. Pass `--signing /path/to/signing` to check development profiles. Missing prerequisites return a failed readiness check. Preparation only needs the selected inputs and source tools. Exit codes are 0 for success, 1 for a failed check, 2 for invalid CLI syntax and 130 for cancellation.
 
 ## Product configuration
 

@@ -1,5 +1,4 @@
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -8,7 +7,7 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, diagnostics, manifest, patches, strings, verification, workspace
+from . import config, diagnostics, manifest, patches, strings, toolchain, verification, workspace
 from .manifest import LAYERS, ROOT, Error, matches, require, safe_path
 
 
@@ -34,7 +33,8 @@ def prepare(data, steps, product, assets, directory, report, mode="development")
     return source
 
 
-def build_command(bazel, settings, profiles, mode, number, output):
+def build_command(bazel, settings, profiles, mode, number, output, *, experimental=False):
+    toolchain.check_override(experimental, mode)
     configuration = "release_arm64" if mode == "release" else "debug_arm64"
     if mode == "unsigned":
         require(profiles is None, "Unsigned builds do not accept --signing")
@@ -42,8 +42,9 @@ def build_command(bazel, settings, profiles, mode, number, output):
     else:
         require(mode in manifest.SIGNED_MODES and profiles, "Missing signing directory")
         signing = ["--codesigningInformationPath", str(profiles)]
+    override = ["--overrideXcodeVersion"] if experimental else []
     return [sys.executable, "build-system/Make/Make.py", "--bazel", str(bazel),
-            "--bazelUserRoot", str(settings.parent / "bazel"), "build",
+            "--bazelUserRoot", str(settings.parent / "bazel"), *override, "build",
             "--configurationPath", str(settings), *signing,
             "--configuration", configuration, "--buildNumber", str(number),
             "--outputBuildArtifactsPath", str(output)]
@@ -88,15 +89,17 @@ def record(data, steps, mode, number, run_id=None):
         raise
 
 
-def build(data, steps, inputs, mode, number, signing, run_id=None):
+def build(data, steps, inputs, mode, number, signing, run_id=None, *, xcode_path=None, allow=False):
+    toolchain.check_override(allow, mode)
     with record(data, steps, mode, number, run_id) as (folder, info):
         with inputs as (product, assets, _):
-            execute(data, steps, product, assets, signing, folder, info)
+            execute(data, steps, product, assets, signing, folder, info, xcode_path=xcode_path, allow=allow)
     return folder
 
 
-def execute(data, steps, product, assets, signing, folder, info):
+def execute(data, steps, product, assets, signing, folder, info, *, xcode_path=None, allow=False):
     mode = info["mode"]
+    toolchain.check_override(allow, mode)
     manifest.check_device_steps(data, steps, mode)
     info["configuration"] = config.public(product)
     preflight(assets)
@@ -104,11 +107,21 @@ def execute(data, steps, product, assets, signing, folder, info):
     require(not workspace.git(ROOT, "status", "--porcelain"), "Commit infrastructure changes before building")
     info["infrastructure_commit"] = workspace.git(ROOT, "rev-parse", "HEAD")
     info["stage"] = "toolchain"
-    bazel, info["toolchain"], issues = workspace.toolchain(data, download=True)
+    bazel, actual, issues = workspace.toolchain(data, xcode_path=xcode_path, allow=allow)
+    developer = actual.get("developer_dir")
+    # Installation paths may identify the operator. Persist only approved toolchain facts.
+    info["toolchain"] = {k: actual[k] for k in ("architecture", "macos", "python", "xcode", "bazel",
+                          "bazel_checksum_verified", "ios_sdks", "experimental", "selection")
+                         if k in actual}
+    info["toolchain"]["expected_xcode"] = data["versions"]["xcode"]
     require(not issues, "; ".join(issues))
+    require(developer, "No selected Xcode developer directory")
+    experimental = actual["experimental"]
+    if experimental:
+        print(f"Experimental Xcode {actual['xcode']} (required {data['versions']['xcode']})", flush=True)
     if mode == "unsigned":
         require(not signing and not product["app"].get("team_id"), "Unsigned mode requires unsigned inputs")
-        require(os.environ.get("GITHUB_ACTIONS") != "true", "Unsigned builds are local only")
+        require(not toolchain.in_ci(), "Unsigned builds are local only")
     else:
         info["stage"] = "signing-preflight"
         require(signing and (signing / "profiles").is_dir(), "Missing --signing directory with profiles/")
@@ -127,10 +140,12 @@ def execute(data, steps, product, assets, signing, folder, info):
         workspace.verify_layer(source, data["layer"])
         info.update(patches_applied=True, stage="configuration")
         config.write_build_config(product, settings, mode)
-        args = build_command(bazel, settings, signing, mode, info["build_number"], output)
+        args = build_command(bazel, settings, signing, mode, info["build_number"], output, experimental=experimental)
         with (folder / "build.log").open("a") as stream:
             print("Source verified and patches applied. Starting Make.py.", file=stream)
-            code = diagnostics.run(args, source, folder, product, info)
+            if experimental:
+                print("Experimental Xcode version override", file=stream)
+            code = diagnostics.run(args, source, folder, product, info, developer_dir=developer)
             print(f"Make.py exit code {code}", file=stream)
         require(code == 0, f"Make.py failed at {info['stage']} (exit {code}). Review local diagnostics.")
         info.update(compiled=True, stage="packaging")

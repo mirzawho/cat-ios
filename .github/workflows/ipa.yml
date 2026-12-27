@@ -66,6 +66,10 @@ jobs:
           python3 -m cli plan --layer "$CAT_LAYER" --mode "$CAT_MODE" ${CAT_PATCHES:+--patches "$CAT_PATCHES"}
           python3 -c 'import os, re; assert re.fullmatch("[1-9][0-9]{0,3}", os.environ["CAT_NUMBER"])'
           df -h .
+      - name: Prepare pinned dependencies without product secrets
+        env:
+          CAT_LAYER: ${{ inputs.layer }}
+        run: python3 -m cli setup --layer "$CAT_LAYER" --non-interactive --allow-downloads
       - name: Build on a protected macOS runner
         env:
           CAT_LAYER: ${{ inputs.layer }}

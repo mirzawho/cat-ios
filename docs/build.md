@@ -4,7 +4,24 @@ The manual workflow runs only on a reviewed default branch in a private reposito
 
 ## Toolchain
 
-Layer 233 requires Xcode 27.1 and macOS 27. Check xcodebuild -version and xcode-select -p. The CLI verifies the Apple Silicon Bazel 9.2.0 binary against versions.json before execution. It uses .work/bazel-9.2.0-darwin-arm64 or downloads the exact upstream release. The global bazel command may be Bazelisk. Use an approved toolchain. No version overrides are used.
+The layer manifest supplies the required macOS major version, Xcode version, Bazel version and SHA-256. Setup and doctor inspect Python, Git, the host, available resources, installed tools, the iOS device SDK and upstream dependencies. A standalone Command Line Tools receipt is optional with full Xcode. The iOS SDK must be available in the selected installation. Peak resource needs are unknown.
+
+### Xcode selection
+
+The CLI reads the application Info.plist and checks the selected directory with xcode-select, xcodebuild -version, -showsdks and -checkFirstLaunchStatus. It honors --xcode-path first, then DEVELOPER_DIR. Otherwise it prefers the active exact version and searches /Applications and ~/Applications for another exact match. All commands rediscover the selection independently. Use the same explicit path for setup, doctor, prepare and build when outside these directories or overriding DEVELOPER_DIR. The CLI sets DEVELOPER_DIR for child processes. It leaves the global developer directory alone.
+
+```sh
+python3 -m cli setup --layer 233 --xcode-path /path/to/Xcode.app --dry-run
+python3 -m cli doctor --layer 233 --mode unsigned --xcode-path /path/to/Xcode.app
+```
+
+Source-only prepare can run without a compatible Xcode. It passes the selected developer directory to patch tools when available. Doctor and build enforce toolchain readiness.
+
+The pinned Make.py supports --overrideXcodeVersion. For a local development or unsigned experiment, opt in on each setup, doctor or build invocation. The CLI records the expected and actual versions and the experimental flag in build-info.json and marks the build log. The override cannot satisfy release or CI checks. It does not bypass SDK, first-launch, platform or Bazel checks. No compatibility claim follows from a successful doctor check.
+
+```sh
+python3 -m cli doctor --layer 233 --mode unsigned --allow-xcode-version-mismatch
+```
 
 The [xcode-27 image](https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md) lists Xcode 27.1. The [hosted runner specification](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) lists 3 cores, 7 GB RAM and 14 GB SSD for standard ARM64. Full source, submodules, Bazel outputs and symbols may exceed that capacity. Record df -h and actual peak disk, memory and duration on the first authorized run. A successful build on this image is unverified.
 
@@ -12,34 +29,27 @@ If necessary, use a dedicated owner-approved, disposable Apple Silicon runner wi
 
 ## Local development
 
-Run the following read-only checks from the repository. Select an installed Xcode by its actual version. If 27.1 is missing, obtain the matching release from [Apple Developer Downloads](https://developer.apple.com/download/all/) and complete its first-run setup with owner approval. The directory name alone is insufficient. The override below is scoped to the current shell and inherited by Make.py.
+A fresh Mac needs Git and Python 3.9 or newer before running the CLI. If Git is missing, run `xcode-select --install` and complete Apple's prompts. Use an approved [Python installer](https://www.python.org/downloads/macos/) if needed. Full Xcode includes command-line tools. See [Apple's tool installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools).
 
 ```sh
-export DEVELOPER_DIR=/Applications/Xcode-27.1.app/Contents/Developer
-xcode-select -p
-xcodebuild -version
-xcodebuild -showsdks
-git submodule status --recursive
-python3 -m cli doctor --layer 233 --signing /path/to/signing
+git clone https://github.com/mirzawho/cat-ios.git
+cd cat-ios
+python3 -m cli setup --layer 233 --dry-run
+python3 -m cli setup --layer 233
+python3 -m cli doctor --layer 233 --mode unsigned
 ```
 
-Replace the example directory with the installed 27.1 path. Doctor reports available space, memory and signing identity count without exposing identities. Peak resource needs are unknown. The build can download Bazel after a successful platform check. To stage the public binary ahead of time, use this in a new shell from the repository root. An existing binary must pass doctor.
+Setup never reads product configuration or compiles. It reuses a valid Bazel at .work/bazel-<version>-darwin-arm64. After approval it downloads only the exact official release into a temporary directory, checks the manifest hash before execution, validates --version and publishes atomically without replacement. A failed or interrupted download leaves no installed binary. Preserve a mismatched file for inspection and move it aside manually before retrying. Setup initializes the pinned Gitlink, missing release tag and recursive dependencies only as needed. Dirty worktrees, unexpected origins or mismatched commits stop setup.
+
+When Xcode is missing, choose an exact installation, an official archive, an experimental check or skip. With [xcodes](https://github.com/XcodesOrg/xcodes), setup uses the Apple data source and --no-superuser. If necessary it offers `brew install xcodesorg/made/xcodes` with separate approval. It never installs Homebrew. Native authentication happens in the terminal. Xcodes may remember the account and store credentials in the macOS Keychain. Keep Apple credentials out of dotenv. The CLI does not capture the prompts or supply credentials. See [Xcodes installation options](https://github.com/XcodesOrg/xcodes#install-xcode).
 
 ```sh
-(
-  set -eu
-  mkdir -p .work
-  name=bazel-9.2.0-darwin-arm64
-  test ! -e ".work/$name"
-  tmp=$(mktemp .work/bazel-XXXXXXXX)
-  trap 'rm -f "$tmp"' EXIT
-  curl --fail --silent --show-error --location --proto '=https' \
-    "https://github.com/bazelbuild/bazel/releases/download/9.2.0/$name" -o "$tmp"
-  printf '%s  %s\n' dd466352a3e4d3581b8898740ee1ff208866ccbe25f8d367c5dcb950219587e6 "$tmp" | shasum -a 256 -c -
-  chmod 700 "$tmp"
-  mv -n "$tmp" ".work/$name"
-)
+python3 -m cli setup --layer 233 --xcode-archive /path/to/official/Xcode.xip
 ```
+
+Setup can expand an official .xip through Apple's xip utility without xcodes. For .aea use a compatible xcodes installation. Xcodes receives a temporary copy so it cannot move the original archive to Trash. Setup checks the version and Apple signature in a private staging directory, then places the app in ~/Applications/Xcode-<version>.app if the destination is vacant. For a manual fallback, obtain the exact release from [Apple Developer Downloads](https://developer.apple.com/download/all/), expand it separately and use --xcode-path. Open the new app to review the license, complete first launch and approve any required administrator prompts. Install the iOS SDK in Xcode Settings > Components if missing. If authentication fails, retry in a local terminal after resolving account access. If an existing path is occupied, inspect it and choose a separate installation directory. Setup never runs sudo, accepts a license or changes xcode-select globally.
+
+Non-interactive setup reports unresolved requirements with exit code 1 and never prompts. Add --allow-downloads to authorize only pinned Git and Bazel downloads. The protected manual workflow runs that command before injecting product secrets. PR validation stays lightweight. CI and release require exact versions. Local builds require setup to have staged Bazel. A signed development doctor check also takes --signing /path/to/signing.
 
 The development plan selects server,identity,name,logo. Prepare checks the source and inputs in a fresh private directory. It can run before the signing and compiler prerequisites are ready. It leaves a patched source tree for inspection. A build starts from a separate checkout and requires committed infrastructure. Use the [local build command](../README.md) only with explicit approval.
 

@@ -1,12 +1,11 @@
 import argparse
 import json
 import os
-import re
 import subprocess
 import sys
 from pathlib import Path
 
-from . import builder, config, github, manifest, strings, verification, workspace
+from . import builder, config, github, manifest, strings, toolchain, verification, workspace
 from .manifest import ROOT, Error, require, safe_path
 
 
@@ -19,9 +18,20 @@ def parser():
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
     commands.add_parser("validate")
-    for name in ("doctor", "source", "plan", "prepare", "build", "verify", "download", "translations"):
+    for name in ("setup", "doctor", "source", "plan", "prepare", "build", "verify", "download", "translations"):
         sub = commands.add_parser(name, allow_abbrev=False)
         sub.add_argument("--layer", required=True)
+        if name in ("setup", "doctor", "prepare", "build"):
+            sub.add_argument("--xcode-path", type=Path, help="Local Xcode.app or Contents/Developer path")
+        if name in ("setup", "doctor", "build"):
+            sub.add_argument("--allow-xcode-version-mismatch", action="store_true",
+                             help="Experimental, local development or unsigned only. Repeat per command.")
+        if name == "setup":
+            group = sub.add_mutually_exclusive_group()
+            group.add_argument("--dry-run", action="store_true", help="Inspect requirements without modifying the workspace")
+            group.add_argument("--non-interactive", action="store_true", help="Never prompt or install Xcode")
+            sub.add_argument("--allow-downloads", action="store_true", help="Authorize pinned Git and Bazel downloads only")
+            sub.add_argument("--xcode-archive", type=Path, help="Official Apple .xip or .aea for interactive installation")
         if name in ("doctor", "plan", "prepare", "build", "verify", "download", "translations"):
             sub.add_argument("--env-file", type=Path,
                              help="Private dotenv (chmod 600), ignored by Git or outside the repo. Process variables win.")
@@ -70,23 +80,12 @@ def plan(data, steps, path=None, mode="development"):
     return missing
 
 
-def doctor(data, steps, path, signing, mode="development"):
-    _, actual, issues = workspace.toolchain(data)
-    source_issues = []
-    try:
-        source = workspace.canonical_submodule()
-        if source is None:
-            source_issues.append("Initialize with git submodule update --init --recursive")
-        else:
-            workspace.check_source(source, data)
-            modules = workspace.git(source, "submodule", "status", "--recursive").splitlines()
-            actual["submodules"] = len(modules)
-            if any(re.match(r"[-+U]", line) for line in modules):
-                source_issues.append("Check recursive submodule pins and initialization")
-            if workspace.git(source, "status", "--porcelain"):
-                source_issues.append("Canonical source has local changes. Preserve them before building.")
-    except (Error, OSError) as exc:
-        source_issues.append(str(exc) if isinstance(exc, Error) else "Cannot inspect Git or upstream")
+def doctor(data, steps, path, signing, mode="development", *, xcode_path=None, allow=False):
+    toolchain.check_override(allow, mode)
+    report = toolchain.inventory(data, xcode_path=xcode_path, allow=allow)
+    actual = report["actual"]
+    issues = report["toolchain_issues"]
+    source_issues = report["source_issues"]
     signing_issues = []
     if mode == "unsigned":
         require(not signing, "Unsigned builds do not accept --signing")
@@ -101,8 +100,7 @@ def doctor(data, steps, path, signing, mode="development"):
                 signing_issues.append("No valid code-signing identities in the active keychains")
         except (Error, OSError):
             signing_issues.append("Cannot inspect signing identities")
-    show({"actual": actual, "toolchain_issues": issues, "source_issues": source_issues,
-          "signing_issues": signing_issues, "resources": "Peak disk and memory needs unverified"})
+    show({**report, "signing_issues": signing_issues})
     missing = plan(data, steps, path, mode)
     if not missing:
         with config.inputs(steps, path, mode=mode) as (product, assets, _):
@@ -119,6 +117,10 @@ def interactive():
     layer = input("Layer: ").strip()
     require(layer in {str(d["layer"]) for d in layers}, "Unknown layer")
     data = manifest.load(layer)
+    operation = input("Operation [setup/doctor/prepare/build/verify/download]: ").strip()
+    require(operation in ("setup", "doctor", "prepare", "build", "verify", "download"), "Unknown operation")
+    if operation == "setup":
+        return ["setup", "--layer", layer]
     ids = []
     for step in data["steps"]:
         enabled = step["default"]
@@ -130,8 +132,6 @@ def interactive():
         if enabled:
             ids.append(step["id"])
     selection = ",".join(ids)
-    operation = input("Operation [doctor/prepare/build/verify/download]: ").strip()
-    require(operation in ("doctor", "prepare", "build", "verify", "download"), "Unknown operation")
     args = [operation, "--layer", layer]
     if operation == "verify" and input("Unsigned package only? [y/N]: ").strip().lower() == "y":
         args += ["--mode", "unsigned"]
@@ -171,6 +171,9 @@ def run(args):
                         step["script"], "exec")
         return
     data = manifest.load(args.layer)
+    if action == "setup":
+        toolchain.setup(data, args)
+        return
     if action == "source":
         with workspace.locked():
             source = workspace.new_workspace(data) / "source"
@@ -209,20 +212,24 @@ def run(args):
     if action == "plan":
         plan(data, steps, path, mode)
     elif action == "doctor":
-        doctor(data, steps, path, args.signing, mode)
+        doctor(data, steps, path, args.signing, mode, xcode_path=args.xcode_path,
+               allow=args.allow_xcode_version_mismatch)
     elif action == "prepare":
-        with workspace.locked(), config.inputs(steps, path, mode=mode) as (product, assets, _):
+        with workspace.locked(), toolchain.preparation_environment(data, args.xcode_path), \
+                config.inputs(steps, path, mode=mode) as (product, assets, _):
             builder.preflight(assets)
             directory = workspace.new_workspace(data)
             print(f"Workspace: {directory}")
             source = builder.prepare(data, steps, product, assets, directory, directory / "patch-report.json", mode)
             print(f"Patched source: {source}")
     elif action == "build":
+        toolchain.check_override(args.allow_xcode_version_mismatch, mode, args.runner)
         require(0 < args.build_number <= 9999, "Build number must be 1–9999")
         if mode == "unsigned":
-            require(args.runner == "local" and not args.signing and os.environ.get("GITHUB_ACTIONS") != "true",
+            require(args.runner == "local" and not args.signing and not toolchain.in_ci(),
                     "Unsigned builds require --runner local without --signing and outside CI")
         if args.runner == "github":
+            require(not args.xcode_path, "Local Xcode paths cannot be used for GitHub builds")
             require(not args.signing, "Use protected GitHub environments for remote signing")
             print(github.dispatch(data, steps, args.build_number, mode, args.github_runner, path))
         else:
@@ -230,7 +237,8 @@ def run(args):
                 signing = args.signing.resolve() if args.signing else None
                 run_id = os.environ.get("GITHUB_RUN_ID") if os.environ.get("GITHUB_ACTIONS") == "true" else None
                 print(builder.build(data, steps, config.inputs(steps, path, mode=mode),
-                                    mode, args.build_number, signing, run_id))
+                                    mode, args.build_number, signing, run_id,
+                                    xcode_path=args.xcode_path, allow=args.allow_xcode_version_mismatch))
 
 
 def main():

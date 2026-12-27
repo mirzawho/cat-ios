@@ -42,7 +42,7 @@ def redact(line, source, secrets):
     return prefix + message
 
 
-def run(args, source, folder, product, info):
+def run(args, source, folder, product, info, *, developer_dir=None):
     """Drain both streams without retaining raw commands, source excerpts or PEM blocks."""
     local = os.environ.get("GITHUB_ACTIONS") != "true"
     secrets = {str(value) for group in product.values() for value in group.values() if value}
@@ -52,7 +52,10 @@ def run(args, source, folder, product, info):
     if local:
         config.private_file(log, b"")
     info["stage"] = "make"
-    with subprocess.Popen(args, cwd=source, env=config.child_env(), stdout=subprocess.PIPE,
+    env = config.child_env()
+    if developer_dir:
+        env["DEVELOPER_DIR"] = developer_dir
+    with subprocess.Popen(args, cwd=source, env=env, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as process:
         in_pem = False
         for raw in process.stdout:
