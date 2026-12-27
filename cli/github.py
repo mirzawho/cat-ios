@@ -44,6 +44,7 @@ def download(data, slug, run_id, head=None, selection=None, number=None, mode=No
 
 
 def dispatch(data, steps, number, mode, runner, env_file=None):
+    require(mode in manifest.SIGNED_MODES, "Unsigned builds are local only")
     manifest.check_device_steps(data, steps, mode)
     slug = repo()
     metadata = json.loads(gh("api", f"repos/{slug}"))

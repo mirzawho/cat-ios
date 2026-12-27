@@ -6,8 +6,9 @@ from .manifest import LAYERS, Error, require, safe_path
 
 
 class Edits:
-    def __init__(self, root):
+    def __init__(self, root, mode="development"):
         self.root = root
+        self.mode = mode
         self.files = {}
 
     def read(self, path):
@@ -47,14 +48,14 @@ class Edits:
         return {path: digest(self.root / path) for path in sorted(self.files)}
 
 
-def apply(source, data, steps, config, assets, report):
+def apply(source, data, steps, config, assets, report, mode="development"):
     results = []
     directory = LAYERS / str(data["layer"])
     for step in steps:
         entry = {"id": step["id"], "status": "failed"}
         results.append(entry)
         try:
-            edits = Edits(source)
+            edits = Edits(source, mode)
             script = safe_path(directory, step["script"])
             entry["script_sha256"] = digest(script)
             runpy.run_path(str(script))["apply"](edits, config, assets)

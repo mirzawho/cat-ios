@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from cli import builder, config, github, manifest, patches, strings, verification, workspace
 from cli.manifest import Error
+from tests import upstream_check
 
 
 class Tooling(unittest.TestCase):
@@ -43,6 +45,20 @@ class Tooling(unittest.TestCase):
         path.write_text('{"a":1,"a":2}')
         with self.assertRaisesRegex(Error, "duplicate"):
             manifest.read_json(path)
+
+    def test_upstream_fetch_retries_only_transient_503(self):
+        url = "https://example.invalid/blob"
+        busy = urllib.error.HTTPError(url, 503, "busy", {}, None)
+        missing = urllib.error.HTTPError(url, 404, "missing", {}, None)
+        with patch("tests.upstream_check.time.sleep"), \
+                patch("tests.upstream_check.urllib.request.urlopen", side_effect=[busy, io.BytesIO(b"blob")]):
+            self.assertEqual(upstream_check.fetch_blob(url), b"blob")
+        for error, count in ((busy, 3), (missing, 1)):
+            with patch("tests.upstream_check.time.sleep"), \
+                    patch("tests.upstream_check.urllib.request.urlopen", side_effect=error) as fetch, \
+                    self.assertRaises(urllib.error.HTTPError):
+                upstream_check.fetch_blob(url)
+            self.assertEqual(fetch.call_count, count)
 
     def test_order_and_selection(self):
         self.assertEqual([s["id"] for s in manifest.select(self.data, "identity,server")],
@@ -235,6 +251,31 @@ class Tooling(unittest.TestCase):
         self.assertIn("--outputBuildArtifactsPath", args)
         self.assertFalse(any("override" in value.lower() for value in args))
         self.assertFalse(set(args) & {"--cacheDir", "--cacheHost", "--disableExtensions"})
+        unsigned = builder.build_command("bazel", self.root / "config.json", None, "unsigned", 7, "export")
+        self.assertIn("debug_arm64", unsigned)
+        self.assertIn("--xcodeManagedCodesigning", unsigned)
+        self.assertNotIn("--codesigningInformationPath", unsigned)
+        self.assertNotIn("--disableProvisioningProfiles", unsigned)
+        self.assertNotIn("--disableExtensions", unsigned)
+        with self.assertRaises(Error):
+            builder.build_command("bazel", self.root / "config.json", "signing", "unsigned", 7, "export")
+
+    def test_unsigned_plan_is_local_only(self):
+        steps = manifest.device_plan(self.data, mode="unsigned")
+        self.assertEqual([s["id"] for s in steps], ["server", "identity", "name", "logo"])
+        with patch("cli.github.repo") as repo, self.assertRaisesRegex(Error, "local only"):
+            github.dispatch(self.data, steps, 1, "unsigned", "hosted")
+        repo.assert_not_called()
+        with self.assertRaises(Error):
+            manifest.device_plan(self.data, "server,identity,name", mode="unsigned")
+        result = subprocess.run([sys.executable, "-m", "cli", "plan", "--layer", "233", "--mode",
+                                 "unsigned", "--env-file", str(config.EXAMPLE)], capture_output=True,
+                                check=True, env=config.child_env())
+        plan = json.loads(result.stdout)
+        self.assertEqual(plan["mode"], "unsigned")
+        self.assertNotIn("CAT_APP_TEAM_ID", plan["missing"])
+        self.assertNotIn("CAT_LOCALIZATION_STRINGS_FILE", plan["missing"])
+        self.assertIn("CAT_APP_API_HASH", plan["missing"])
 
     def test_development_profiles_cover_every_target(self):
         app = {"bundle_id": "example.test", "team_id": "TESTTEAM00"}
@@ -278,7 +319,7 @@ class Tooling(unittest.TestCase):
             with zipfile.ZipFile(archive) as package, self.assertRaises(Error):
                 verification.check_executable(package, "", plist)
 
-    def test_artifact_verification(self):
+    def package_fixture(self, unsigned=False):
         app = {"name": "Cat", "bundle_id": "example.test", "url_scheme": "cat-test", "team_id": "TESTTEAM00"}
         info = {"layer": 233, "run_id": "run", "upstream": self.data["upstream"],
                 "infrastructure_commit": "a" * 40, "stage": "complete", "exit_code": 0,
@@ -299,7 +340,7 @@ class Tooling(unittest.TestCase):
             archive.writestr("Payload/Test.app/Info.plist", plistlib.dumps(plist))
             archive.writestr("Payload/Test.app/Test", executable)
             archive.writestr("Payload/Test.app/Assets.car", b"fixture")
-            for ext in verification.EXTENSIONS:
+            for ext in (() if unsigned else verification.EXTENSIONS):
                 root = f"Payload/Test.app/PlugIns/{ext}.appex/"
                 archive.writestr(root + "Info.plist", plistlib.dumps({**device, "CFBundleIdentifier": "example.test." + ext}))
                 archive.writestr(root + "Test", executable)
@@ -308,6 +349,15 @@ class Tooling(unittest.TestCase):
             {"id": s["id"], "status": "applied", "files": {"file": "a" * 64},
              "script_sha256": config.digest(manifest.LAYERS / "233" / s["script"])}
             for s in manifest.device_plan(self.data)]))
+        if unsigned:
+            app.pop("team_id")
+            info.update(mode="unsigned", status="package-verified", package_verified=True,
+                        signature_verified=False, installation_verified=False,
+                        connectivity_verified=False, smoke_tests_verified=False)
+        return app, info, ipa
+
+    def test_artifact_verification(self):
+        app, info, ipa = self.package_fixture()
         verification.checksums(self.root, info)
         with patch("cli.verification.signature") as signature:
             verification.verify(self.root, self.data, "run", app)
@@ -339,6 +389,28 @@ class Tooling(unittest.TestCase):
             ipa.write_bytes(b"corrupted")
             with self.assertRaisesRegex(Error, "Checksum"):
                 verification.verify(self.root, self.data, "run", app)
+
+    def test_unsigned_package_requires_explicit_verification(self):
+        app, info, ipa = self.package_fixture(unsigned=True)
+        verification.checksums(self.root, info)
+        with patch("cli.verification.signature") as signature:
+            verification.verify(self.root, self.data, "run", app, expected_mode="unsigned")
+            with self.assertRaisesRegex(Error, "signed build"):
+                verification.verify(self.root, self.data, "run", app)
+            for changes in ({"signature_verified": True}, {"status": "verified"}, {"mode": "development"},
+                            {"installation_verified": True}, {"package_verified": False}):
+                verification.checksums(self.root, {**info, **changes})
+                with self.assertRaises(Error):
+                    verification.verify(self.root, self.data, "run", app, expected_mode="unsigned")
+            signature.assert_not_called()
+        original = ipa.read_bytes()
+        for name in ("PlugIns/Test.appex/Info.plist", "embedded.mobileprovision", "_CodeSignature/CodeResources"):
+            ipa.write_bytes(original)
+            with zipfile.ZipFile(ipa, "a") as archive:
+                archive.writestr("Payload/Test.app/" + name, b"fixture")
+            verification.checksums(self.root, info)
+            with self.assertRaisesRegex(Error, "Unsigned package"):
+                verification.verify(self.root, self.data, "run", app, expected_mode="unsigned")
 
     def test_github_dispatch_tracks_exact_run(self):
         with patch("cli.config.identity"), patch("cli.github.repo", return_value="example/project"), \

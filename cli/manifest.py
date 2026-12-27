@@ -7,6 +7,8 @@ LAYERS = ROOT / "patchs"
 REPOSITORY = "https://github.com/TelegramMessenger/Telegram-iOS.git"
 SERIALIZATION = "submodules/TelegramCore/Sources/State/Serialization.swift"
 STATUSES = ("unverified", "build-verified", "runtime-verified")
+SIGNED_MODES = ("development", "release")
+MODES = (*SIGNED_MODES, "unsigned")
 
 
 class Error(Exception):
@@ -78,7 +80,7 @@ def load(layer):
         require(matches(digest, r"[a-f0-9]{40}"), f"Invalid blob pin: {path}")
     steps = data["steps"]
     require(isinstance(steps, list) and isinstance(data["modes"], list), "Invalid steps or modes")
-    require(data["modes"] in (["development"], ["development", "release"]), "Invalid build modes")
+    require(data["modes"] in (["development"], list(SIGNED_MODES), list(MODES)), "Invalid build modes")
     seen = set()
     for step in steps:
         fields(step, ("id", "title", "required", "default", "requires", "inputs", "script"), "step")

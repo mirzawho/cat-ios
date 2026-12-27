@@ -170,7 +170,7 @@ def private_file(path, payload):
 
 
 @contextmanager
-def inputs(steps, env_file=None, *, strict=True, environ=None, asset_root=ROOT):
+def inputs(steps, env_file=None, *, strict=True, environ=None, asset_root=ROOT, mode="development"):
     """Resolve only requested fields and keep a staged PEM alive through patch application."""
     process = os.environ if environ is None else environ
     values = DEFAULTS.copy()
@@ -180,6 +180,8 @@ def inputs(steps, env_file=None, *, strict=True, environ=None, asset_root=ROOT):
         values.update(dotenv(ROOT / ".env"))
     values.update({key: process[key] for key in (*VARIABLES.values(), KEY_B64) if key in process})
     fields = dict.fromkeys(item for step in steps for item in step["inputs"])
+    if mode == "unsigned":
+        fields.pop("app.team_id", None)
     if "app.api_id" in fields:
         fields["app.appstore_id"] = None
     product = {"server": {}, "app": {}, "localization": {}}
@@ -233,8 +235,8 @@ def inputs(steps, env_file=None, *, strict=True, environ=None, asset_root=ROOT):
         yield product, assets, missing
 
 
-def identity(env_file=None):
-    with inputs([{"inputs": IDENTITY}], env_file) as (product, _, _):
+def identity(env_file=None, mode="development"):
+    with inputs([{"inputs": IDENTITY}], env_file, mode=mode) as (product, _, _):
         return product["app"]
 
 
@@ -247,8 +249,10 @@ def public(data):
 
 def write_build_config(data, path, mode):
     app = data["app"]
-    values = {key: app[key] for key in ("bundle_id", "team_id", "api_id", "api_hash")}
-    values.update(app_specific_url_scheme=app["url_scheme"], is_internal_build=str(mode == "development").lower(),
+    values = {key: app[key] for key in ("bundle_id", "api_id", "api_hash")}
+    # Make.py requires a team_id field even when the app has no signing identity.
+    values["team_id"] = "" if mode == "unsigned" else app["team_id"]
+    values.update(app_specific_url_scheme=app["url_scheme"], is_internal_build=str(mode != "release").lower(),
                   is_appstore_build="false", appstore_id=app["appstore_id"] or "0",
                   premium_iap_product_id="", enable_siri=False, enable_icloud=False)
     private_file(path, json.dumps(values).encode())

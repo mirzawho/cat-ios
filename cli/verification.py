@@ -44,6 +44,7 @@ def signing_identities():
 
 
 def check_profiles(signing, app, mode):
+    require(mode in manifest.SIGNED_MODES, "Expected a signed mode")
     require((signing / "profiles").is_dir(), "Missing signing profiles directory")
     identities = set(signing_identities())
     require(identities, "No valid code-signing identities in the active keychains")
@@ -94,6 +95,12 @@ def inspect_ipa(path, info, app):
             require(not item.filename.startswith("/") and "\\" not in item.filename and
                     ".." not in item.filename.split("/") and
                     not stat.S_ISLNK(item.external_attr >> 16), "Unsafe IPA entry")
+        if info["mode"] == "unsigned":
+            # A linker may emit an ad-hoc Mach-O seal. Reject provisioned or signed bundles.
+            require(not any(part in ("PlugIns", "Watch", "_CodeSignature", "CodeResources") or
+                            part.endswith((".appex", ".mobileprovision", ".provisionprofile"))
+                            for name in names for part in name.split("/")),
+                    "Unsigned package must contain only the app and no provisioning or bundle signature")
         require(len(names) == len(set(names)) and archive.testzip() is None, "Invalid IPA archive")
         roots = [name for name in names if re.fullmatch(r"Payload/[^/]+\.app/Info.plist", name)]
         require(len(roots) == 1, "Expected one application")
@@ -128,12 +135,14 @@ def inspect_ipa(path, info, app):
             extension = plistlib.loads(archive.read(name))
             check_executable(archive, name.removesuffix("Info.plist"), extension)
             identifiers.append(extension["CFBundleIdentifier"])
-        require(sorted(identifiers) == sorted(app["bundle_id"] + "." + s for s in EXTENSIONS),
+        expected = [] if info["mode"] == "unsigned" else [app["bundle_id"] + "." + s for s in EXTENSIONS]
+        require(sorted(identifiers) == sorted(expected),
                 "Unexpected extension identifiers")
     return root
 
 
 def signature(path, root, info, app):
+    require(info["mode"] in manifest.SIGNED_MODES, "Expected a signed mode")
     with tempfile.TemporaryDirectory() as directory:
         command(["ditto", "-x", "-k", str(path), directory])
         bundle = Path(directory) / root
@@ -166,7 +175,7 @@ def checksums(folder, info):
     (folder / "checksums.sha256").write_text("".join(f"{h}  {n}\n" for n, h in hashes.items()))
 
 
-def verify(folder, data, run_id, app):
+def verify(folder, data, run_id, app, *, expected_mode=None):
     info = read_json(safe_path(folder, "build-info.json"))
     require(isinstance(info, dict) and {"run_id", "layer", "upstream", "versions", "status",
             "signature_verified", "stage", "exit_code", "source_prepared", "patches_applied", "compiled",
@@ -175,8 +184,18 @@ def verify(folder, data, run_id, app):
     require(info["run_id"] == run_id and info["layer"] == data["layer"] and
             info["upstream"] == data["upstream"] and info["versions"] == data["versions"],
             "Run metadata mismatch")
-    require(info["status"] == "verified" and info["signature_verified"] is True
-            and info["stage"] == "complete" and type(info["exit_code"]) is int and info["exit_code"] == 0,
+    require(expected_mode is None or info["mode"] == expected_mode, "Build mode mismatch")
+    unsigned = expected_mode == "unsigned"
+    if unsigned:
+        require(info["status"] == "package-verified" and info.get("package_verified") is True
+                and info["signature_verified"] is False
+                and all(info.get(k) is False for k in ("installation_verified", "connectivity_verified",
+                                                       "smoke_tests_verified")),
+                "Expected an unsigned package for external signing")
+    else:
+        require(info["mode"] in manifest.SIGNED_MODES and info["status"] == "verified"
+                and info["signature_verified"] is True, "Expected a verified signed build")
+    require(info["stage"] == "complete" and type(info["exit_code"]) is int and info["exit_code"] == 0,
             "Build did not pass verification")
     require(all(info[k] is True for k in ("source_prepared", "patches_applied", "compiled", "ipa_generated")),
             "Incomplete build milestones")
@@ -207,5 +226,6 @@ def verify(folder, data, run_id, app):
             "Incomplete patch report")
     path = folder / "Cat.ipa"
     root = inspect_ipa(path, info, app)
-    signature(path, root, info, app)
+    if not unsigned:
+        signature(path, root, info, app)
     return info

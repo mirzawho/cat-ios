@@ -29,8 +29,11 @@ def parser():
             sub.add_argument("--patches", help="exact comma-separated IDs. See list for device requirements and defaults.")
         if name in ("doctor", "build"):
             sub.add_argument("--signing", type=Path, help="directory containing profiles/ for local device builds")
-        if name in ("build", "plan"):
-            sub.add_argument("--mode", choices=["development", "release"], default="development")
+        if name in ("build", "plan", "doctor", "prepare"):
+            modes = manifest.MODES if name in ("build", "plan") else ("development", "unsigned")
+            sub.add_argument("--mode", choices=modes, default="development")
+        if name == "verify":
+            sub.add_argument("--mode", choices=manifest.MODES, help="Use unsigned for package-only checks")
         if name == "build":
             sub.add_argument("--runner", choices=["local", "github"], required=True)
             sub.add_argument("--build-number", type=int, required=True)
@@ -56,10 +59,10 @@ def list_layers():
     return layers
 
 
-def plan(data, steps, path=None):
-    with config.inputs(steps, path, strict=False) as (product, _, missing):
+def plan(data, steps, path=None, mode="development"):
+    with config.inputs(steps, path, strict=False, mode=mode) as (product, _, missing):
         summary = config.public(product)
-    show({"layer": data["layer"], "status": data["status"], "upstream": data["upstream"],
+    show({"layer": data["layer"], "mode": mode, "status": data["status"], "upstream": data["upstream"],
           "versions": data["versions"], "patches": [s["id"] for s in steps],
           "configuration": summary, "missing": missing,
           "missing_device_patches": [name for name in data["device_required"]
@@ -67,7 +70,7 @@ def plan(data, steps, path=None):
     return missing
 
 
-def doctor(data, steps, path, signing):
+def doctor(data, steps, path, signing, mode="development"):
     _, actual, issues = workspace.toolchain(data)
     source_issues = []
     try:
@@ -85,11 +88,13 @@ def doctor(data, steps, path, signing):
     except (Error, OSError) as exc:
         source_issues.append(str(exc) if isinstance(exc, Error) else "Cannot inspect Git or upstream")
     signing_issues = []
-    if not signing:
+    if mode == "unsigned":
+        require(not signing, "Unsigned builds do not accept --signing")
+    elif not signing:
         signing_issues.append("Supply --signing with profiles/ to check the seven development profiles")
     elif not (signing / "profiles").is_dir():
         signing_issues.append("Missing profiles/ in --signing")
-    if actual["macos"]:
+    if actual["macos"] and mode != "unsigned":
         try:
             actual["valid_signing_identities"] = len(verification.signing_identities())
             if not actual["valid_signing_identities"]:
@@ -98,9 +103,9 @@ def doctor(data, steps, path, signing):
             signing_issues.append("Cannot inspect signing identities")
     show({"actual": actual, "toolchain_issues": issues, "source_issues": source_issues,
           "signing_issues": signing_issues, "resources": "Peak disk and memory needs unverified"})
-    missing = plan(data, steps, path)
+    missing = plan(data, steps, path, mode)
     if not missing:
-        with config.inputs(steps, path) as (product, assets, _):
+        with config.inputs(steps, path, mode=mode) as (product, assets, _):
             builder.preflight(assets)
             if signing and not signing_issues:
                 verification.check_profiles(signing, product["app"], "development")
@@ -125,20 +130,26 @@ def interactive():
         if enabled:
             ids.append(step["id"])
     selection = ",".join(ids)
-    steps = manifest.select(data, selection)
-    plan(data, steps)
     operation = input("Operation [doctor/prepare/build/verify/download]: ").strip()
     require(operation in ("doctor", "prepare", "build", "verify", "download"), "Unknown operation")
     args = [operation, "--layer", layer]
+    if operation == "verify" and input("Unsigned package only? [y/N]: ").strip().lower() == "y":
+        args += ["--mode", "unsigned"]
     if operation in ("verify", "download"):
         return args + ["--run-id", input("Run ID: ").strip()]
     args += ["--patches", selection]
+    modes = data["modes"] if operation == "build" else [m for m in data["modes"] if m != "release"]
+    mode = input(f"Mode [{' / '.join(modes)}] (development): ").strip() or "development"
+    require(mode in modes, "Unsupported mode")
+    args += ["--mode", mode]
+    steps = manifest.select(data, selection, mode)
+    plan(data, steps, mode=mode)
     if operation == "build":
         runner = input("Runner [local/github]: ").strip()
-        mode = input(f"Mode [{' / '.join(data['modes'])}]: ").strip()
         manifest.device_plan(data, selection, mode)
-        args += ["--runner", runner, "--mode", mode, "--build-number", input("Build number: ").strip()]
-        if runner == "local":
+        require(mode != "unsigned" or runner == "local", "Unsigned builds are local only")
+        args += ["--runner", runner, "--build-number", input("Build number: ").strip()]
+        if runner == "local" and mode != "unsigned":
             args += ["--signing", input("Signing directory: ").strip()]
         require(input("Start build? [y/N]: ").strip().lower() == "y", "Build cancelled")
     return args
@@ -184,26 +195,33 @@ def run(args):
         if action == "download":
             print(github.download(data, github.repo(), args.run_id, env_file=args.env_file))
         else:
-            verification.verify(folder, data, args.run_id, config.identity(args.env_file))
-            print(f"Verified package and signature: {folder}")
+            verification.verify(folder, data, args.run_id, config.identity(args.env_file, args.mode),
+                                expected_mode=args.mode)
+            if args.mode == "unsigned":
+                print(f"Package verified for external signing. Signature and installation unverified: {folder}")
+            else:
+                print(f"Verified package and signature: {folder}")
         return
     mode = getattr(args, "mode", "development")
     select = manifest.device_plan if action in ("doctor", "build") else manifest.select
     steps = select(data, args.patches, mode)
     path = args.env_file
     if action == "plan":
-        plan(data, steps, path)
+        plan(data, steps, path, mode)
     elif action == "doctor":
-        doctor(data, steps, path, args.signing)
+        doctor(data, steps, path, args.signing, mode)
     elif action == "prepare":
-        with workspace.locked(), config.inputs(steps, path) as (product, assets, _):
+        with workspace.locked(), config.inputs(steps, path, mode=mode) as (product, assets, _):
             builder.preflight(assets)
             directory = workspace.new_workspace(data)
             print(f"Workspace: {directory}")
-            source = builder.prepare(data, steps, product, assets, directory, directory / "patch-report.json")
+            source = builder.prepare(data, steps, product, assets, directory, directory / "patch-report.json", mode)
             print(f"Patched source: {source}")
     elif action == "build":
         require(0 < args.build_number <= 9999, "Build number must be 1–9999")
+        if mode == "unsigned":
+            require(args.runner == "local" and not args.signing and os.environ.get("GITHUB_ACTIONS") != "true",
+                    "Unsigned builds require --runner local without --signing and outside CI")
         if args.runner == "github":
             require(not args.signing, "Use protected GitHub environments for remote signing")
             print(github.dispatch(data, steps, args.build_number, mode, args.github_runner, path))
@@ -211,7 +229,8 @@ def run(args):
             with workspace.locked(build=True), workspace.locked():
                 signing = args.signing.resolve() if args.signing else None
                 run_id = os.environ.get("GITHUB_RUN_ID") if os.environ.get("GITHUB_ACTIONS") == "true" else None
-                print(builder.build(data, steps, config.inputs(steps, path), mode, args.build_number, signing, run_id))
+                print(builder.build(data, steps, config.inputs(steps, path, mode=mode),
+                                    mode, args.build_number, signing, run_id))
 
 
 def main():
