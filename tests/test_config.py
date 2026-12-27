@@ -241,7 +241,8 @@ class Configuration(unittest.TestCase):
                     patch("cli.workspace.verify_layer"), patch("cli.verification.check_profiles"), \
                     patch("cli.patches.apply", return_value=[]), patch("cli.diagnostics.subprocess.Popen", side_effect=make), \
                     patch("cli.workspace.command", side_effect=Error("shutdown failed")), \
-                    patch.dict(os.environ, self.env), self.assertRaisesRegex(Error, "Make.py failed"):
+                    patch.dict(os.environ, {**self.env, "GITHUB_ACTIONS": "false"}), \
+                    self.assertRaisesRegex(Error, "Make.py failed"):
                 builder.build(self.data, steps, nullcontext((product, assets, [])), "development", 1, self.root, "run")
         self.assertEqual(list(work.iterdir()), [])
         folder = self.root / "build/233/run"
