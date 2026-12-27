@@ -129,38 +129,44 @@ class Configuration(unittest.TestCase):
             pass
 
     def test_optional_fields_and_invalid_values(self):
+        # Use the tracked template instead of the developer's private .env.
         env = {**self.env, "CAT_LOCALIZATION_STRINGS_FILE": "../bad", "CAT_APP_LOGO_FILE": "bad"}
-        with config.inputs(self.steps, environ=env, asset_root=self.root) as (_, files, _):
+        with config.inputs(self.steps, config.EXAMPLE, environ=env, asset_root=self.root) as (_, files, _):
             self.assertEqual(set(files), {"rsa_public_key_file"})
         for key in ("CAT_LOCALIZATION_STRINGS_FILE", "CAT_APP_LOGO_FILE"):
-            with self.assertRaisesRegex(Error, key), config.inputs(manifest.select(self.data, "server,identity,name,logo,localization"),
-                                                                  environ={**self.env, key: "../bad"}):
+            with self.assertRaisesRegex(Error, key), config.inputs(
+                    manifest.select(self.data, "server,identity,name,logo,localization"),
+                    config.EXAMPLE, environ={**self.env, key: "../bad"}, asset_root=self.root):
                 pass
         for key, bad in (("CAT_APP_API_ID", "-1"), ("CAT_SERVER_DC_ID", "0"), ("CAT_SERVER_PORT", "65536"),
                          ("CAT_APP_API_HASH", "invalid"), ("CAT_APP_TEAM_ID", "bad"), ("CAT_SERVER_HOST", "::1")):
-            with self.assertRaisesRegex(Error, key), config.inputs(self.steps, environ={**self.env, key: bad}):
+            with self.assertRaisesRegex(Error, key), config.inputs(
+                    self.steps, config.EXAMPLE, environ={**self.env, key: bad}, asset_root=self.root):
                 pass
 
     def test_key_sources_and_cleanup(self):
-        env = {**self.env, config.KEY_B64: self.encoded}
-        with config.inputs(self.steps, environ=env) as (_, files, _):
+        env = {**self.env, config.KEY_FILE: "", config.KEY_B64: self.encoded}
+        with config.inputs(self.steps, config.EXAMPLE, environ=env) as (_, files, _):
             path = files["rsa_public_key_file"]
             self.assertEqual(path.read_bytes(), self.pem)
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
         self.assertFalse(path.exists())
-        with self.assertRaisesRegex(RuntimeError, "failed"), config.inputs(self.steps, environ=env) as (_, files, _):
+        with self.assertRaisesRegex(RuntimeError, "failed"), config.inputs(
+                self.steps, config.EXAMPLE, environ=env) as (_, files, _):
             path = files["rsa_public_key_file"]
             raise RuntimeError("failed")
         self.assertFalse(path.exists())
         for bad in ({config.KEY_FILE: "config/test.pem"}, {config.KEY_B64: "invalid!"},
                     {"CAT_SERVER_RSA_SHA256": "0" * 64},
                     {config.KEY_B64: base64.b64encode(b"-----BEGIN " + b"PRIVATE KEY-----\n").decode()}):
-            with self.assertRaisesRegex(Error, config.KEY_B64), config.inputs(self.steps, environ={**env, **bad}):
+            with self.assertRaisesRegex(Error, config.KEY_B64), config.inputs(
+                    self.steps, config.EXAMPLE, environ={**env, **bad}):
                 pass
         self.assertEqual(self.key.read_bytes(), self.pem)
         with self.assertRaisesRegex(Error, "SHA-256 mismatch"), config.inputs(
-                self.steps, environ={**self.env, "CAT_SERVER_RSA_SHA256": "0" * 64}, asset_root=self.root):
+                self.steps, config.EXAMPLE, environ={**self.env, "CAT_SERVER_RSA_SHA256": "0" * 64},
+                asset_root=self.root):
             pass
 
     def test_keychain_password_is_not_a_process_argument(self):
@@ -233,7 +239,7 @@ class Configuration(unittest.TestCase):
             process = Mock(returncode=17, stdout=io.BytesIO(output))
             return nullcontext(process)
 
-        with config.inputs(steps, environ=self.env, asset_root=self.root) as (product, assets, _):
+        with config.inputs(steps, config.EXAMPLE, environ=self.env, asset_root=self.root) as (product, assets, _):
             with patch.object(builder, "ROOT", self.root), patch.object(workspace, "WORK", work), \
                     patch("cli.workspace.git", side_effect=["", "head"]), \
                     patch("cli.workspace.checkout", side_effect=lambda data, source: source.mkdir()), \
