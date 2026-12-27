@@ -51,11 +51,17 @@
     "submodules/TelegramPresentationData/Sources/PresentationData.swift": "97e348d0ff74846223a56717da0a56ebf0fe8754",
     "submodules/MtProtoKit/Sources/MTBackupAddressSignals.m": "fd24a11fdc3fe04cdcf7ec531c065e0ad1038273",
     "submodules/TelegramUI/Sources/AppDelegate.swift": "cf304286a75dcd1d352e6ef39f427548a4be0106",
+    "submodules/PasscodeCore/Sources/Passcode.swift": "d1ff0f651b44645eb6c6a7f2f3b3e7dfe26e69ae",
+    "submodules/PasscodeCore/Sources/AccountManagerIntegration.swift": "63039ccf103b35dd7475f7067631baa66399406d",
+    "submodules/BuildConfig/Sources/BuildConfig.m": "0038369a1c6e3ed113adc76ee8558728f87651fc",
+    "submodules/TelegramCore/Sources/Account/AccountManager.swift": "c3c37c555de662b93fa00d8d5cfec50c5ed5f661",
+    "MODULE.bazel": "f8c3cc719136ad22ef063fd6d3af8962d26d2dc7",
     ".gitmodules": "ea7781a0d18550ae149812a38d0477b37576996e"
   },
   "modes": [
     "development",
-    "release"
+    "release",
+    "unsigned"
   ],
   "device_required": ["server", "identity", "name", "logo"],
   "steps": [

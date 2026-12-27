@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -25,19 +26,25 @@ def preflight(assets):
             raise Error("Cannot read CAT_APP_LOGO_FILE") from None
 
 
-def prepare(data, steps, product, assets, directory, report):
+def prepare(data, steps, product, assets, directory, report, mode="development"):
     source = directory / "source"
     workspace.checkout(data, source)
-    patches.apply(source, data, steps, product, assets, report)
+    patches.apply(source, data, steps, product, assets, report, mode=mode)
     workspace.verify_layer(source, data["layer"])
     return source
 
 
 def build_command(bazel, settings, profiles, mode, number, output):
-    configuration = "debug_arm64" if mode == "development" else "release_arm64"
+    configuration = "release_arm64" if mode == "release" else "debug_arm64"
+    if mode == "unsigned":
+        require(profiles is None, "Unsigned builds do not accept --signing")
+        signing = ["--xcodeManagedCodesigning"]
+    else:
+        require(mode in manifest.SIGNED_MODES and profiles, "Missing signing directory")
+        signing = ["--codesigningInformationPath", str(profiles)]
     return [sys.executable, "build-system/Make/Make.py", "--bazel", str(bazel),
             "--bazelUserRoot", str(settings.parent / "bazel"), "build",
-            "--configurationPath", str(settings), "--codesigningInformationPath", str(profiles),
+            "--configurationPath", str(settings), *signing,
             "--configuration", configuration, "--buildNumber", str(number),
             "--outputBuildArtifactsPath", str(output)]
 
@@ -57,7 +64,7 @@ def record(data, steps, mode, number, run_id=None):
             "patches": [s["id"] for s in steps], "input_hashes": {},
             "status": "started", "stage": "configuration", "exit_code": None,
             "source_prepared": False, "patches_applied": False, "compiled": False,
-            "ipa_generated": False, "signature_verified": False,
+            "ipa_generated": False, "package_verified": False, "signature_verified": False,
             "installation_verified": False, "connectivity_verified": False, "smoke_tests_verified": False}
     log = folder / "build.log"
     metadata = folder / "build-info.json"
@@ -66,7 +73,7 @@ def record(data, steps, mode, number, run_id=None):
     try:
         info["input_hashes"]["manifest"] = config.digest(LAYERS / str(data["layer"]) / "cli.json")
         yield folder, info
-        info.update(status="verified", stage="complete")
+        info.update(status="package-verified" if mode == "unsigned" else "verified", stage="complete")
         verification.checksums(folder, info)
     except BaseException as exc:
         info.update(status="failed", failure=type(exc).__name__)
@@ -99,9 +106,13 @@ def execute(data, steps, product, assets, signing, folder, info):
     info["stage"] = "toolchain"
     bazel, info["toolchain"], issues = workspace.toolchain(data, download=True)
     require(not issues, "; ".join(issues))
-    info["stage"] = "signing-preflight"
-    require(signing and (signing / "profiles").is_dir(), "Missing --signing directory with profiles/")
-    verification.check_profiles(signing, product["app"], mode)
+    if mode == "unsigned":
+        require(not signing and not product["app"].get("team_id"), "Unsigned mode requires unsigned inputs")
+        require(os.environ.get("GITHUB_ACTIONS") != "true", "Unsigned builds are local only")
+    else:
+        info["stage"] = "signing-preflight"
+        require(signing and (signing / "profiles").is_dir(), "Missing --signing directory with profiles/")
+        verification.check_profiles(signing, product["app"], mode)
     info["stage"] = "checkout"
     # Make.py also writes variables.bzl and profile copies inside the source tree.
     temp = tempfile.TemporaryDirectory(prefix="build-", dir=workspace.WORK)
@@ -112,7 +123,7 @@ def execute(data, steps, product, assets, signing, folder, info):
         output = directory / "export"
         workspace.checkout(data, source)
         info.update(source_prepared=True, stage="patches")
-        patches.apply(source, data, steps, product, assets, folder / "patch-report.json")
+        patches.apply(source, data, steps, product, assets, folder / "patch-report.json", mode=mode)
         workspace.verify_layer(source, data["layer"])
         info.update(patches_applied=True, stage="configuration")
         config.write_build_config(product, settings, mode)
@@ -127,9 +138,12 @@ def execute(data, steps, product, assets, signing, folder, info):
         require(ipa.is_file() and not ipa.is_symlink(), "Missing exported IPA")
         info.update(ipa_generated=True, stage="artifact-verification")
         root = verification.inspect_ipa(ipa, info, product["app"])
-        info["stage"] = "signature-verification"
-        verification.signature(ipa, root, info, product["app"])
-        info.update(signature_verified=True, stage="artifacts")
+        info["package_verified"] = True
+        if mode != "unsigned":
+            info["stage"] = "signature-verification"
+            verification.signature(ipa, root, info, product["app"])
+            info["signature_verified"] = True
+        info["stage"] = "artifacts"
         symbols = output / "Telegram.DSYMs.zip"
         if symbols.is_file():
             with zipfile.ZipFile(symbols) as archive:

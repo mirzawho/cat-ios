@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cli import builder, ci_signing, config, diagnostics, manifest, workspace
+from cli import __main__, builder, ci_signing, config, diagnostics, manifest, workspace
 from cli.manifest import Error
 
 
@@ -179,6 +179,84 @@ class Configuration(unittest.TestCase):
             run.return_value.stderr = b"import: returned 1"
             with self.assertRaisesRegex(Error, "Keychain operation failed"):
                 ci_signing.security("import", "fixture.p12", "-P", password)
+
+    def test_unsigned_inputs_skip_team_only(self):
+        steps = manifest.device_plan(self.data, mode="unsigned")
+        env = {**self.env, "CAT_APP_TEAM_ID": ""}
+        (self.key.parent / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        with config.inputs(steps, config.EXAMPLE, environ=env, asset_root=self.root,
+                           mode="unsigned") as (product, assets, missing):
+            self.assertFalse(missing)
+            self.assertNotIn("team_id", product["app"])
+            self.assertNotIn("strings_file", assets)
+            path = self.root / "settings.json"
+            config.write_build_config(product, path, "unsigned")
+            self.assertEqual(json.loads(path.read_text())["team_id"], "")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        for mode in ("development", "release"):
+            with self.assertRaisesRegex(Error, "CAT_APP_TEAM_ID"), config.inputs(
+                    steps, config.EXAMPLE, environ=env, asset_root=self.root, mode=mode):
+                pass
+        with self.assertRaisesRegex(Error, "SHA-256 mismatch"), config.inputs(
+                steps, config.EXAMPLE, environ={**env, "CAT_SERVER_RSA_SHA256": "0" * 64},
+                asset_root=self.root, mode="unsigned"):
+            pass
+
+    def test_unsigned_is_rejected_by_protected_ci(self):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "CAT_LAYER": "233",
+                                     "CAT_MODE": "unsigned"}, clear=True), \
+                patch("cli.ci_signing.security") as security, self.assertRaisesRegex(Error, "signed builds"):
+            ci_signing.main()
+        security.assert_not_called()
+
+    def test_unsigned_doctor_checks_toolchain_without_signing(self):
+        args = __main__.parser().parse_args(["doctor", "--layer", "233", "--mode", "unsigned",
+                                            "--env-file", str(config.EXAMPLE)])
+        with patch("cli.workspace.toolchain", return_value=(None, {"macos": "27"}, ["Missing Xcode"])), \
+                patch("cli.workspace.canonical_submodule", return_value=self.root), \
+                patch("cli.workspace.check_source"), patch("cli.workspace.git", return_value=""), \
+                patch("cli.verification.signing_identities") as identities, \
+                patch("cli.__main__.show") as show, self.assertRaisesRegex(Error, "prerequisites"):
+            __main__.run(args)
+        identities.assert_not_called()
+        self.assertEqual(show.call_args_list[0].args[0]["toolchain_issues"], ["Missing Xcode"])
+        self.assertEqual(show.call_args_list[0].args[0]["signing_issues"], [])
+        self.assertNotIn("CAT_APP_TEAM_ID", show.call_args_list[1].args[0]["missing"])
+
+    def test_unsigned_make_failure_cleans_up_without_signing(self):
+        steps = manifest.device_plan(self.data, mode="unsigned")
+        work = self.root / ".work"
+        work.mkdir()
+        (self.key.parent / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        inputs = config.inputs(steps, config.EXAMPLE, environ={**self.env, "CAT_APP_TEAM_ID": ""},
+                               asset_root=self.root, mode="unsigned")
+
+        def fail(args, source, folder, product, info):
+            self.assertIn("--xcodeManagedCodesigning", args)
+            self.assertNotIn("--codesigningInformationPath", args)
+            settings = Path(args[args.index("--configurationPath") + 1])
+            self.assertEqual(json.loads(settings.read_text())["team_id"], "")
+            info.update(stage="analysis", exit_code=7)
+            return 7
+
+        with patch.object(builder, "ROOT", self.root), patch.object(workspace, "WORK", work), \
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), \
+                patch("cli.workspace.git", side_effect=["", "a" * 40]), \
+                patch("cli.workspace.toolchain", return_value=("bazel", {}, [])), \
+                patch("cli.workspace.checkout", side_effect=lambda data, source: source.mkdir()), \
+                patch("cli.workspace.verify_layer"), patch("cli.patches.apply") as apply, \
+                patch("cli.verification.check_profiles") as profiles, patch("cli.verification.signature") as sign, \
+                patch("cli.diagnostics.run", side_effect=fail), self.assertRaisesRegex(Error, "Make.py failed"):
+            builder.build(self.data, steps, inputs, "unsigned", 1, None, "run")
+        self.assertEqual(apply.call_args.kwargs["mode"], "unsigned")
+        profiles.assert_not_called()
+        sign.assert_not_called()
+        self.assertEqual(list(work.iterdir()), [])
+        info = json.loads((self.root / "build/233/run/build-info.json").read_text())
+        self.assertEqual((info["stage"], info["exit_code"]), ("analysis", 7))
+        self.assertFalse(info["signature_verified"])
+        self.assertFalse(info["package_verified"])
+        self.assertNotIn(self.env["CAT_APP_API_HASH"], json.dumps(info))
 
     def test_security_argument_serialization_and_limits(self):
         line = ci_signing.security_line(["import", "a b", "a'b", 'a"b', "a\\b", "", " $!#;\t"])

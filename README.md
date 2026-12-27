@@ -65,7 +65,7 @@ Explicit process variables override the root `.env`, including empty values. Use
 
 Use the approved 2048-bit RSA public key and compare its lower-case SHA-256 digest of DER SubjectPublicKeyInfo against an independent trusted source. Leave the Base64 field empty for local PEM use. For Base64, clear the file field in the example. Two nonempty sources fail. If neither is set, the absent file variable defaults to `config/server_rsa_public_key.pem`. Private keys are rejected. The public key stays outside Git for operational privacy. Anyone with the IPA can recover the embedded public key.
 
-Only selected steps need their inputs. For example, `python3 -m cli plan --layer 233 --patches server,identity` needs no logo or Persian catalog. The development plan requires `server,identity,name,logo`. Persian and RTL are off by default. Opt in with `--patches server,identity,name,logo,localization` and append `,rtl` for RTL. Only localization needs the Persian catalog. Release still requires all six patches and runtime verification. Verification and download use the expected name, bundle ID, team and scheme from local configuration. Remote builds obtain their product inputs from the protected environment.
+Only selected steps need their inputs. For example, `python3 -m cli plan --layer 233 --patches server,identity` needs no logo or Persian catalog. Development and unsigned device builds require `server,identity,name,logo`. Persian and RTL are off by default. Opt in with `--patches server,identity,name,logo,localization` and append `,rtl` for RTL. Only localization needs the Persian catalog. Release still requires all six patches and runtime verification. Signed verification and download use the expected name, bundle ID, team and scheme from local configuration. Unsigned verification uses the same identity checks except for the team. Remote builds obtain their product inputs from the protected environment.
 
 ### Migration
 
@@ -86,7 +86,22 @@ Keep private inputs in config/ and generated workspaces in .work/. Build artifac
 
 ## Builds and evidence
 
-Read [build and signing](docs/build.md) before explicitly selecting a build. The current public repository cannot host private signed IPA artifacts. Release mode is gated on runtime verification.
+For external signing, use the local-only unsigned mode. Leave `CAT_APP_TEAM_ID` empty if unavailable. The Cat endpoint, independently verified RSA key, backend credentials, bundle ID, URL scheme, name and logo are still required. Prepare and doctor do not compile.
+
+```sh
+python3 -m cli plan --layer 233 --mode unsigned
+python3 -m cli doctor --layer 233 --mode unsigned
+python3 -m cli prepare --layer 233 --mode unsigned
+```
+
+After explicit build authorization and a successful doctor check, use the following command. Verify the original package before handing a private copy to Sideloadly. The unsigned verifier checks package integrity only.
+
+```sh
+python3 -m cli build --layer 233 --runner local --mode unsigned --build-number 1
+python3 -m cli verify --layer 233 --mode unsigned --run-id RUN_ID
+```
+
+Read [build and signing](docs/build.md) for external signing limits and signed builds. The current public repository cannot host private signed IPA artifacts. Release mode is gated on runtime verification.
 
 ```sh
 python3 -m cli build --layer 233 --runner local --mode development --build-number 1 --signing /path/to/signing
@@ -96,6 +111,6 @@ python3 -m cli download --layer 233 --run-id RUN_ID
 python3 -m cli verify --layer 233 --run-id RUN_ID
 ```
 
-Build outputs are under build/<layer>/<run-id>/. A verified IPA requires identity, package and signature checks. Installation, connectivity and smoke tests require [separate evidence](docs/acceptance.md).
+Build outputs are under build/<layer>/<run-id>/. Unsigned results have status `package-verified` with `signature_verified: false`. Signed results require identity, package and signature checks. Installation, connectivity and smoke tests require [separate evidence](docs/acceptance.md).
 
 Read [AGENTS.md](AGENTS.md) and [.agents](.agents/README.md) before changes. Track work in [GitHub Issues](https://github.com/mirzawho/cat-ios/issues). Follow the [upgrade workflow](.agents/workflows/layer-upgrade.md) and [distribution review](docs/licensing.md).

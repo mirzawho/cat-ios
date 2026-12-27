@@ -64,6 +64,7 @@ def main():
     os.umask(0o077)
     data = manifest.load(os.environ["CAT_LAYER"])
     mode = os.environ["CAT_MODE"]
+    require(mode in manifest.SIGNED_MODES, "Only signed builds are permitted in CI")
     steps = manifest.device_plan(data, os.environ.get("CAT_PATCHES") or None, mode)
     require(re.fullmatch(r"[1-9][0-9]{0,3}", os.environ.get("CAT_NUMBER", "")), "Invalid CAT_NUMBER")
     number = int(os.environ["CAT_NUMBER"])

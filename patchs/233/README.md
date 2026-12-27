@@ -9,7 +9,7 @@ The ordered steps, input fields, defaults and dependencies live in cli.json. The
 | Step | Scope and precondition | Expected result |
 |---|---|---|
 | server | Account.swift, Network.swift, ManagedConfigurationUpdates.swift, Serialization.swift, MTContext.m, MTDiscoverConnectionSignals.m, MTTcpConnection.m, MTDatacenterAuthMessageService.m and AuthorizationSequenceController.swift. Require one approved IPv4 endpoint and a matching RSA digest. | One seed and initial DC, direct MtProtoKit, pinned keys, restricted TCP routes, no external login mail or update links. |
-| identity | Telegram/BUILD URL fragment and extension targets, upstream configuration variables. Require owner identity and API credentials. | Cat scheme only, group.<bundle_id> for the app and six extensions. |
+| identity | Telegram/BUILD URL fragment and extension targets, upstream configuration variables. Require owner identity and API credentials. | Cat scheme only. Signed builds use group.<bundle_id> for the app and six extensions. Unsigned uses app-private storage and Keychain, without extensions or push registration. |
 | name | Telegram/BUILD and localized InfoPlist.strings. Require expected bundle name counts. | Cat display and bundle names, including Arabic and Korean overrides. |
 | logo | Telegram.icon/icon.json with Plane and Oval layers, opaque PNG, alternate icon target. | One Cat.png layer and no registered alternate icons. Validate with actool and a device before approval. |
 | localization | AppStringResources, DefaultPresentationStrings, RMIntro, AuthorizationSequenceSplashController, Network, Localizations and ManagedLocalizationUpdatesOperations. Require complete catalog and matching Tour.Title1. | Persian bundle and launch UI, fa API default, explicit selection kept, fa sync ignored. |
@@ -17,7 +17,9 @@ The ordered steps, input fields, defaults and dependencies live in cli.json. The
 
 ## Preparation evidence
 
-Run `python3 -m tests.upstream_check Telegram-iOS` to check pinned blobs and both plans without private inputs. A successful prepare produces a private patched checkout and per-step report. Check the four applied IDs, English defaults, unchanged RTL controls, configured scheme and Cat.png layer. Upstream generates empty language placeholders including fa. Only the optional localization patch replaces that placeholder with a real catalog.
+Run `python3 -m tests.upstream_check Telegram-iOS` to check pinned blobs, both signed selections and the unsigned plan without private inputs. A successful prepare produces a private patched checkout and per-step report. Check the four applied IDs, English defaults, unchanged RTL controls, configured scheme and Cat.png layer. Upstream generates empty language placeholders including fa. Only the optional localization patch replaces that placeholder with a real catalog.
+
+The unsigned identity variant applies only to the isolated checkout. It updates Make.py, Telegram/BUILD, the pinned rules_apple ios_application profile partial, AppDelegate.swift and Passcode.swift. Check the device flags, the dedicated Application Support/Cat subtree, and use of the private access group. Do not transfer these changes to signed builds. See [external signing](../../docs/build.md#local-unsigned-device-package-for-sideloadly).
 
 ## Network boundary
 
