@@ -88,13 +88,15 @@ class Tooling(unittest.TestCase):
 
     def test_missing_inputs_and_invalid_config(self):
         steps = manifest.select(self.data)
-        with self.assertRaisesRegex(Error, "CAT_APP_LOGO_FILE"), config.inputs(steps, environ={}):
+        with self.assertRaisesRegex(Error, "CAT_APP_LOGO_FILE"), config.inputs(
+                steps, config.EXAMPLE, environ={}, asset_root=self.root):
             pass
         for name, value in (("CAT_APP_BUNDLE_ID", "ph.telegra.Telegraph"),
                             ("CAT_APP_URL_SCHEME", "tg"), ("CAT_SERVER_PORT", "true"),
                             ("CAT_SERVER_HOST", "example.com"), ("CAT_APP_LOGO_FILE", "../logo.png"),
                             ("CAT_SERVER_RSA_SHA256", "abc"), ("CAT_APP_TEAM_ID", '"test"')):
-            with self.assertRaisesRegex(Error, name), config.inputs(steps, environ={name: value}):
+            with self.assertRaisesRegex(Error, name), config.inputs(
+                    steps, config.EXAMPLE, environ={name: value}, asset_root=self.root):
                 pass
 
     def test_redaction(self):
