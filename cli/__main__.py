@@ -23,7 +23,7 @@ def parser():
         sub.add_argument("--layer", required=True)
         if name in ("doctor", "plan", "prepare", "build", "verify", "download", "translations"):
             sub.add_argument("--env-file", type=Path,
-                             help="Use this dotenv file instead of repository .env. Process variables win.")
+                             help="Private dotenv (chmod 600), ignored by Git or outside the repo. Process variables win.")
         if name in ("doctor", "plan", "prepare", "build"):
             sub.add_argument("--patches", help="exact comma-separated IDs in any order")
         if name in ("build", "plan"):

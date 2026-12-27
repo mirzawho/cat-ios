@@ -51,7 +51,7 @@ fi
 
 Edit the file privately. Dotenv is plaintext. Limit filesystem access and keep it outside shared backups. The CLI parses UTF-8 `KEY=value` lines as data. Single or double quotes preserve spaces and comment characters. Blank lines and comments are allowed. Duplicate or unknown keys and malformed lines fail. Shell commands and variable interpolation are disabled.
 
-Explicit process variables override the root `.env`, including empty values. Use `--env-file PATH` to select a different file. GitHub Actions reads the process environment alone by default. Asset paths are relative to the repository root even with a custom dotenv file. Use a private, ignored path such as `config/`.
+Explicit process variables override the root `.env`, including empty values. Use `--env-file PATH` to select a different file. For every private dotenv file, run `chmod 600` and keep it outside the repository or in an ignored location such as `config/`. The CLI rejects group or other permissions, symlinks, tracked files and paths Git could stage. The tracked `.env.example` is accepted only with the exact safe placeholders. GitHub Actions reads the process environment alone by default. Asset paths are relative to the repository root even with a custom dotenv file.
 
 | Selection | Environment variables |
 |---|---|

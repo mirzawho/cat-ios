@@ -48,6 +48,7 @@ class Configuration(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.env_file = self.root / ".env"
+        self.env_file.touch(mode=0o600)
         self.data = manifest.load(233)
         self.steps = manifest.select(self.data, "server,identity")
         self.key = self.root / "config/server_rsa_public_key.pem"
@@ -55,6 +56,8 @@ class Configuration(unittest.TestCase):
         self.key.write_bytes(self.pem)
 
     def test_local_and_environment_only(self):
+        workspace.command(["git", "init", "-q"], self.root)
+        (self.root / ".gitignore").write_text(".env\n")
         self.env_file.write_text("\n".join(f"{k}={v}" for k, v in self.env.items()))
         with patch.object(config, "ROOT", self.root):
             with config.inputs(self.steps, environ={}, asset_root=self.root) as (local, files, missing):
@@ -90,6 +93,40 @@ class Configuration(unittest.TestCase):
             with self.assertRaises(Error) as err:
                 config.dotenv(self.env_file)
             self.assertNotIn("secret", str(err.exception))
+
+    def test_dotenv_permissions_and_git_visibility(self):
+        self.env_file.write_text("CAT_APP_NAME=PrivateFixture\n")
+        with patch.object(config, "ROOT", self.root):
+            for mode in (0o640, 0o604, 0o666):
+                self.env_file.chmod(mode)
+                with self.assertRaisesRegex(Error, "chmod 600") as err, config.inputs(self.steps, environ={}):
+                    pass
+                self.assertNotIn("PrivateFixture", str(err.exception))
+                self.assertEqual(self.env_file.stat().st_mode & 0o777, mode)
+            self.env_file.chmod(0o600)
+            workspace.command(["git", "init", "-q"], self.root)
+            (self.root / ".gitignore").write_text(".env\nconfig/\n")
+            custom = self.root / "private-input"
+            custom.write_bytes(self.env_file.read_bytes())
+            custom.chmod(0o600)
+            with self.assertRaisesRegex(Error, "untracked and ignored"), config.inputs(self.steps, custom):
+                pass
+            ignored = self.key.parent / "settings"
+            custom.rename(ignored)
+            self.assertEqual(config.dotenv(ignored)["CAT_APP_NAME"], "PrivateFixture")
+            workspace.command(["git", "add", "-f", "--", "config/settings"], self.root)
+            with self.assertRaisesRegex(Error, "untracked and ignored"), config.inputs(self.steps, ignored):
+                pass
+            alias = self.root / "alias.env"
+            alias.symlink_to(self.env_file)
+            with self.assertRaises(Error):
+                config.dotenv(alias)
+
+    def test_example_cannot_act_as_a_private_file(self):
+        self.env_file.write_text("CAT_APP_NAME=PrivateFixture\n")
+        with patch.object(config, "EXAMPLE", self.env_file), self.assertRaisesRegex(Error, "incomplete"), \
+                config.inputs(self.steps, self.env_file):
+            pass
 
     def test_optional_fields_and_invalid_values(self):
         env = {**self.env, "CAT_LOCALIZATION_STRINGS_FILE": "../bad", "CAT_APP_LOGO_FILE": "bad"}
@@ -129,13 +166,21 @@ class Configuration(unittest.TestCase):
     def test_keychain_password_is_not_a_process_argument(self):
         password = "fixture # $ ' \""
         with patch.dict(os.environ, {"CAT_P12_PASSWORD": password}), \
-                patch("cli.ci_signing.subprocess.run", return_value=Mock(returncode=0, stdout="", stderr="")) as run:
+                patch("cli.ci_signing.subprocess.run", return_value=Mock(returncode=0, stdout=b"", stderr=b"")) as run:
             ci_signing.security("import", "fixture.p12", "-P", password)
-            self.assertEqual(run.call_args.args[0], ["security", "-i"])
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/security", "-i"])
             self.assertNotIn("CAT_P12_PASSWORD", run.call_args.kwargs["env"])
-            run.return_value.stderr = "import: returned 1"
+            run.return_value.stderr = b"import: returned 1"
             with self.assertRaisesRegex(Error, "Keychain operation failed"):
                 ci_signing.security("import", "fixture.p12", "-P", password)
+
+    def test_security_argument_serialization_and_limits(self):
+        line = ci_signing.security_line(["import", "a b", "a'b", 'a"b', "a\\b", "", " $!#;\t"])
+        self.assertEqual(line, b'"import" "a b" "a\'b" "a\\"b" "a\\\\b" "" " $!#;\t"\n')
+        for args in (["import", "bad\r"], ["import", "bad\n"], ["import", "bad\0"], ["x"] * 33,
+                     ["import", "é" * 2048]):
+            with self.assertRaises(Error):
+                ci_signing.security_line(args)
 
     def test_cli_redaction(self):
         env = {**config.child_env(), **self.env, config.KEY_B64: self.encoded, "GITHUB_ACTIONS": "true"}

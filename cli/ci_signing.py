@@ -40,14 +40,23 @@ def product_assets(token):
     return result.stdout
 
 
+def security_line(args):
+    # Apple's split_line treats each quoted segment as one argument. Backslash
+    # escapes the next byte even inside quotes. Adjacent segments never concatenate.
+    require(0 < len(args) <= 32 and all(not re.search(r"[\0\r\n]", arg) for arg in args),
+            "Invalid keychain arguments")
+    quoted = ['"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"' for arg in args]
+    line = (" ".join(quoted) + "\n").encode("utf-8")
+    require(len(line) < 4096, "Keychain command exceeds the interactive input limit")
+    return line
+
+
 def security(*args):
-    # security -i accepts commands on stdin and reports individual failures on stderr.
-    require(all("\n" not in arg and "\r" not in arg for arg in args), "Invalid keychain argument")
-    result = subprocess.run(["security", "-i"], input=shlex.join(args) + "\n",
-                            capture_output=True, text=True, env=config.child_env())
-    require(result.returncode == 0 and not re.search(r"returned -?[1-9]\d*", result.stderr),
+    result = subprocess.run(["/usr/bin/security", "-i"], input=security_line(args),
+                            capture_output=True, env=config.child_env())
+    require(result.returncode == 0 and not re.search(rb"returned -?[1-9]\d*", result.stderr),
             f"Keychain operation failed: {args[0]}")
-    return result.stdout
+    return result.stdout.decode("utf-8")
 
 
 def main():

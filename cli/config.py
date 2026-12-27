@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from contextlib import ExitStack, contextmanager
@@ -71,11 +72,24 @@ def digest(path):
     return sha.hexdigest()
 
 
-def dotenv(path):
+def dotenv(path, *, example=False):
     try:
-        require(path.is_file() and not path.is_symlink() and path.stat().st_size <= 65536,
-                "Expected a regular dotenv file up to 64 KiB")
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_size <= 65536,
+                    "Expected a regular dotenv file up to 64 KiB")
+            if not example:
+                require(not info.st_mode & 0o077,
+                        "Private dotenv permissions are too broad. Run chmod 600 on the file and retry.")
+                resolved = path.resolve()
+                if resolved.is_relative_to(ROOT):
+                    check = subprocess.run(["git", "check-ignore", "-q", "--", str(resolved.relative_to(ROOT))],
+                                           cwd=ROOT, env=child_env(), capture_output=True)
+                    require(check.returncode == 0,
+                            "Private dotenv must be untracked and ignored. Use .env, config/ or a path outside the repository.")
+            lines = stream.read(65537)
+            require(len(lines) <= 65536, "Dotenv file exceeds 64 KiB")
+            lines = lines.decode("utf-8-sig").splitlines()
     except (OSError, UnicodeError):
         raise Error("Cannot read UTF-8 dotenv file") from None
     result = {}
@@ -101,11 +115,12 @@ def dotenv(path):
 
 
 def validate_example():
-    example = dotenv(EXAMPLE)
+    example = dotenv(EXAMPLE, example=True)
     expected = dict.fromkeys((*VARIABLES.values(), KEY_B64), "")
     expected.update(DEFAULTS)
     expected[KEY_FILE] = DEFAULT_PEM
     require(example == expected, "Unsafe or incomplete .env.example")
+    return example
 
 
 def typed(name, value):
@@ -160,7 +175,7 @@ def inputs(steps, env_file=None, *, strict=True, environ=None, asset_root=ROOT):
     process = os.environ if environ is None else environ
     values = DEFAULTS.copy()
     if env_file is not None:
-        values.update(dotenv(env_file))
+        values.update(validate_example() if env_file.absolute() == EXAMPLE else dotenv(env_file))
     elif process.get("GITHUB_ACTIONS") != "true" and ((ROOT / ".env").exists() or (ROOT / ".env").is_symlink()):
         values.update(dotenv(ROOT / ".env"))
     values.update({key: process[key] for key in (*VARIABLES.values(), KEY_B64) if key in process})
