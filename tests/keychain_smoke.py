@@ -17,11 +17,14 @@ def exercise(directory, fail):
         security("create-keychain", "-p", password, keychain)
         security("lock-keychain", keychain)
         security("unlock-keychain", "-p", password, keychain)
-        item = secrets.token_hex(16) + special
-        args = ("-a", "fixture", "-s", "cat-test")
-        security("add-generic-password", *args, "-w", item, keychain)
-        stored = security("find-generic-password", *args, "-w", keychain)
-        require(stored.removesuffix("\n") == item, "Synthetic argument round trip failed")
+        # Apple's -w prints hex for an item containing any non-printable byte.
+        for account, suffix in (("printable", special.split("\t")[0]), ("binary", special)):
+            item = secrets.token_hex(16) + suffix
+            args = ("-a", account, "-s", "cat-test")
+            security("add-generic-password", *args, "-w", item, keychain)
+            stored = security("find-generic-password", *args, "-w", keychain)
+            expected = item.encode("utf-8").hex() if account == "binary" else item
+            require(stored.removesuffix("\n") == expected, "Synthetic argument round trip failed")
         if fail:
             try:
                 security("add-generic-password", *args, "-w", item, keychain)
