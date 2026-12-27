@@ -40,6 +40,17 @@ class Tooling(unittest.TestCase):
             with patch("cli.manifest.read_json", return_value=updated), self.assertRaises(Error):
                 manifest.load(233)
 
+    def test_layer_233_rejects_unapproved_main_datacenters_before_patching(self):
+        steps = manifest.select(self.data, "server,identity")
+        for dc in (-1, 0, 6, 9999):
+            with self.subTest(dc=dc), self.assertRaisesRegex(Error, "CAT_SERVER_DC_ID"):
+                patches.apply(self.root, self.data, steps, {"server": {
+                    "dc_id": dc, "host": "192.0.2.1", "port": 30001,
+                }}, {}, self.root / "report.json", mode="unsigned")
+            self.assertEqual([item["status"] for item in json.loads(
+                (self.root / "report.json").read_text())], ["failed"])
+            self.assertEqual(list(self.root.iterdir()), [self.root / "report.json"])
+
     def test_duplicate_json(self):
         path = self.root / "duplicate.json"
         path.write_text('{"a":1,"a":2}')

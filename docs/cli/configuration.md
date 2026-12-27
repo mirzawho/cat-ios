@@ -46,7 +46,7 @@ python3 -m cli plan --layer 233 --mode unsigned --env-file config/test.env
 | --- | --- | --- | --- |
 | `CAT_SERVER_HOST` | Cat endpoint as an IPv4 literal | Server patch | `192.0.2.10` (documentation address) |
 | `CAT_SERVER_PORT` | TCP port | Server patch | `1–65535` |
-| `CAT_SERVER_DC_ID` | Datacenter | Server patch | `1–9999` |
+| `CAT_SERVER_DC_ID` | Initial logical datacenter | Server patch | `1–5` for layer 233 |
 | `CAT_SERVER_RSA_SHA256` | Approved fingerprint | Server patch | 64 lowercase hex digits |
 | `CAT_SERVER_RSA_PUBLIC_KEY_FILE` | Public PEM path | File source | `config/server_rsa_public_key.pem` |
 | `CAT_SERVER_RSA_PUBLIC_KEY_B64` | Encoded public PEM | Base64 source | One Base64 line |

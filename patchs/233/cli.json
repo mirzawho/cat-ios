@@ -56,6 +56,18 @@
     "submodules/BuildConfig/Sources/BuildConfig.m": "0038369a1c6e3ed113adc76ee8558728f87651fc",
     "submodules/TelegramCore/Sources/Account/AccountManager.swift": "c3c37c555de662b93fa00d8d5cfec50c5ed5f661",
     "MODULE.bazel": "f8c3cc719136ad22ef063fd6d3af8962d26d2dc7",
+    "submodules/TelegramCore/Sources/Authorization.swift": "96c133604ea828395cc9d1ff4c6aa8fe07605a3e",
+    "submodules/TelegramCore/Sources/Utils/Log.swift": "bfd2784ec158d8f28620c7849c59f2d6040314aa",
+    "submodules/TelegramCore/Sources/Network/FetchHttpResource.swift": "6133e8798c1e49b010d19b8c06e6628b8ccab0c9",
+    "submodules/TelegramCore/Sources/State/Sync/DifferencePolicy.swift": "9f5e6fe14bf02728ae28b88eb23b9cd7656bbca5",
+    "submodules/TelegramCore/Sources/TelegramEngine/Auth/AuthTransfer.swift": "80d216ab08cb34a21bf6b390820e8ae09d364c38",
+    "submodules/AuthorizationUI/Sources/AuthorizationSequencePhoneEntryController.swift": "9f9d88664935d82c8e3683a2cb64c26974388699",
+    "submodules/UrlHandling/Sources/UrlHandling.swift": "dfbff08cfee77b12f8dc35e8f4f877c2845d2b50",
+    "submodules/TelegramUI/Sources/OpenResolvedUrl.swift": "7810bdb668bba833d2a0a87407876cf92c2ed596",
+    "submodules/MtProtoKit/Sources/MTProto.m": "f249024d9586fedcfda828ee5896f14f0239f852",
+    "submodules/MtProtoKit/Sources/MTRequestMessageService.m": "fb828b8f77f0c7f6fc4cdc9a31a70a40ffbbc2e3",
+    "submodules/MtProtoKit/Sources/MTInternalMessageParser.m": "c2e8bbefed2468948a8ce5b2d344ea7d2b06f061",
+    "submodules/MtProtoKit/Sources/MTBindKeyMessageService.m": "ac0b6adf1333725732b6a13259ebbe4797254688",
     ".gitmodules": "ea7781a0d18550ae149812a38d0477b37576996e"
   },
   "modes": [
@@ -67,7 +79,7 @@
   "steps": [
     {
       "id": "server",
-      "title": "Pin single Cat DC and RSA key",
+      "title": "Pin Cat endpoint, logical DCs and RSA key",
       "required": true,
       "default": true,
       "requires": [],
