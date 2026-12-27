@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from cli import builder, config, github, manifest, patches, strings, verification, workspace
 from cli.manifest import Error
+from tests import upstream_check
 
 
 class Tooling(unittest.TestCase):
@@ -43,6 +45,20 @@ class Tooling(unittest.TestCase):
         path.write_text('{"a":1,"a":2}')
         with self.assertRaisesRegex(Error, "duplicate"):
             manifest.read_json(path)
+
+    def test_upstream_fetch_retries_only_transient_503(self):
+        url = "https://example.invalid/blob"
+        busy = urllib.error.HTTPError(url, 503, "busy", {}, None)
+        missing = urllib.error.HTTPError(url, 404, "missing", {}, None)
+        with patch("tests.upstream_check.time.sleep"), \
+                patch("tests.upstream_check.urllib.request.urlopen", side_effect=[busy, io.BytesIO(b"blob")]):
+            self.assertEqual(upstream_check.fetch_blob(url), b"blob")
+        for error, count in ((busy, 3), (missing, 1)):
+            with patch("tests.upstream_check.time.sleep"), \
+                    patch("tests.upstream_check.urllib.request.urlopen", side_effect=error) as fetch, \
+                    self.assertRaises(urllib.error.HTTPError):
+                upstream_check.fetch_blob(url)
+            self.assertEqual(fetch.call_count, count)
 
     def test_order_and_selection(self):
         self.assertEqual([s["id"] for s in manifest.select(self.data, "identity,server")],

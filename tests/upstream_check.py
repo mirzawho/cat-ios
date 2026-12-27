@@ -4,6 +4,8 @@ import hashlib
 import runpy
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -101,6 +103,17 @@ def check_plans(source, data):
         check_edits(source, data, manifest.device_plan(data, mode="unsigned"), "unsigned")
 
 
+def fetch_blob(url):
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=20) as result:
+                return result.read(4_000_000)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 503 or attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+
 def main():
     if len(sys.argv) == 2:
         source = Path(sys.argv[1]).resolve()
@@ -109,7 +122,7 @@ def main():
         return
     for data in manifest.discover():
         with tempfile.TemporaryDirectory() as folder:
-            source = Path(folder)
+            source = Path(folder).resolve()
             base = f"https://raw.githubusercontent.com/TelegramMessenger/Telegram-iOS/{data['upstream']['commit']}/"
             files = {file: base + file for file in data["blobs"]}
             if "unsigned" in data["modes"]:
@@ -121,8 +134,7 @@ def main():
             for file, url in files.items():
                 path = manifest.safe_path(source, file)
                 path.parent.mkdir(parents=True, exist_ok=True)
-                with urllib.request.urlopen(url, timeout=20) as result:
-                    path.write_bytes(result.read(4_000_000))
+                path.write_bytes(fetch_blob(url))
             check_plans(source, data)
 
 
