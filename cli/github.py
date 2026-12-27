@@ -3,7 +3,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import config, workspace, verification
+from . import config, manifest, workspace, verification
 from .manifest import ROOT, matches, require, safe_path
 
 WORKFLOW = "ipa.yml"
@@ -44,6 +44,7 @@ def download(data, slug, run_id, head=None, selection=None, number=None, mode=No
 
 
 def dispatch(data, steps, number, mode, runner, env_file=None):
+    manifest.check_device_steps(data, steps, mode)
     slug = repo()
     metadata = json.loads(gh("api", f"repos/{slug}"))
     require(metadata["private"], "Signed IPA artifacts require a private repository")

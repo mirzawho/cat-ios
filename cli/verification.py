@@ -1,14 +1,17 @@
+import hashlib
 import json
 import plistlib
 import re
 import stat
+import struct
 import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
 
 from .config import child_env, digest
-from .manifest import read_json, require, safe_path
+from . import manifest
+from .manifest import matches, read_json, require, safe_path
 from .workspace import command
 
 EXTENSIONS = ("Share", "NotificationContent", "NotificationService", "Widget", "SiriIntents", "BroadcastUpload")
@@ -22,20 +25,29 @@ def profile(path):
 
 
 def check_profile(data, bundle, team, mode):
-    from datetime import datetime
+    from datetime import datetime, timezone
 
     entitlements = data["Entitlements"]
     require(entitlements["application-identifier"] == f"{team}.{bundle}" and
             entitlements["com.apple.developer.team-identifier"] == team,
             "Profile identity mismatch")
-    require(data["ExpirationDate"] > datetime.utcnow() and data.get("ProvisionedDevices"),
+    require(data["ExpirationDate"] > datetime.now(timezone.utc).replace(tzinfo=None) and data.get("ProvisionedDevices"),
             "Expected an unexpired registered-device profile")
     require(entitlements.get("get-task-allow", False) == (mode == "development"),
             "Profile type mismatch")
     return entitlements
 
 
+def signing_identities():
+    output = command(["security", "find-identity", "-v", "-p", "codesigning"])
+    return set(re.findall(r"(?m)^\s*\d+\) ([A-Fa-f0-9]{40})\s", output.upper()))
+
+
 def check_profiles(signing, app, mode):
+    require((signing / "profiles").is_dir(), "Missing signing profiles directory")
+    identities = set(signing_identities())
+    require(identities, "No valid code-signing identities in the active keychains")
+    devices = None
     profiles = {}
     for path in (signing / "profiles").glob("*.mobileprovision"):
         data = profile(path)
@@ -48,11 +60,31 @@ def check_profiles(signing, app, mode):
         key = f"{team}.{identifier}"
         require(key in profiles, f"Missing provisioning profile for {suffix or 'main app'}")
         entitlements = check_profile(profiles[key], identifier, team, mode)
+        certificates = {hashlib.sha1(cert).hexdigest().upper() for cert in profiles[key]["DeveloperCertificates"]}
+        identities &= certificates
+        require(identities, "No common signing identity across provisioning profiles")
+        registered = set(profiles[key]["ProvisionedDevices"])
+        devices = registered if devices is None else devices & registered
+        require(devices, "No common registered device across provisioning profiles")
         require(f"group.{bundle}" in entitlements.get("com.apple.security.application-groups", []),
                 f"Missing App Group in {suffix or 'main app'}")
         if not suffix:
             require(entitlements.get("aps-environment") == ("development" if mode == "development" else "production"),
                     "Missing or incompatible APNs entitlement")
+
+
+def check_executable(archive, directory, plist):
+    name = plist.get("CFBundleExecutable")
+    require(matches(name, r"[A-Za-z0-9_.-]+") and name not in (".", ".."), "Invalid executable name")
+    require(plist.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "Expected an iOS device bundle")
+    entry = directory + name
+    require(entry in archive.namelist(), "Missing bundle executable")
+    with archive.open(entry) as stream:
+        header = stream.read(16)
+    # The pinned debug_arm64 and release_arm64 targets emit thin 64-bit Mach-O executables.
+    require(len(header) == 16, "Truncated bundle executable")
+    magic, cpu, _, kind = struct.unpack("<IIII", header)
+    require((magic, cpu, kind) == (0xfeedfacf, 0x0100000c, 2), "Expected an ARM64 Mach-O executable")
 
 
 def inspect_ipa(path, info, app):
@@ -67,6 +99,7 @@ def inspect_ipa(path, info, app):
         require(len(roots) == 1, "Expected one application")
         root = roots[0].removesuffix("Info.plist")
         plist = plistlib.loads(archive.read(roots[0]))
+        check_executable(archive, root, plist)
         require(plist["CFBundleIdentifier"] == app["bundle_id"] and
                 plist["CFBundleDisplayName"] == app["name"] and plist["CFBundleName"] == app["name"],
                 "Application identity mismatch")
@@ -75,8 +108,10 @@ def inspect_ipa(path, info, app):
         schemes = [s for item in plist["CFBundleURLTypes"] for s in item["CFBundleURLSchemes"]]
         require(schemes == [app["url_scheme"]], "Unexpected URL schemes")
         icons = plist["CFBundleIcons"]
-        require(icons.get("CFBundlePrimaryIcon") and not icons.get("CFBundleAlternateIcons") and
-                root + "Assets.car" in names, "Primary icon missing or unexpected alternate icons")
+        require(icons.get("CFBundlePrimaryIcon", {}).get("CFBundleIconName") == "Telegram"
+                and not icons.get("CFBundleAlternateIcons") and root + "Assets.car" in names
+                and archive.getinfo(root + "Assets.car").file_size > 0,
+                "Primary icon missing or unexpected alternate icons")
         if "localization" in info["patches"]:
             require(root + "fa.lproj/Localizable.strings" in names and
                     archive.getinfo(root + "fa.lproj/Localizable.strings").file_size > 0,
@@ -88,7 +123,11 @@ def inspect_ipa(path, info, app):
                             for k in ("CFBundleDisplayName", "CFBundleName")),
                         "Unexpected localized name")
         extensions = [name for name in names if re.fullmatch(re.escape(root) + r"PlugIns/[^/]+\.appex/Info.plist", name)]
-        identifiers = [plistlib.loads(archive.read(n))["CFBundleIdentifier"] for n in extensions]
+        identifiers = []
+        for name in extensions:
+            extension = plistlib.loads(archive.read(name))
+            check_executable(archive, name.removesuffix("Info.plist"), extension)
+            identifiers.append(extension["CFBundleIdentifier"])
         require(sorted(identifiers) == sorted(app["bundle_id"] + "." + s for s in EXTENSIONS),
                 "Unexpected extension identifiers")
     return root
@@ -129,16 +168,29 @@ def checksums(folder, info):
 
 def verify(folder, data, run_id, app):
     info = read_json(safe_path(folder, "build-info.json"))
+    require(isinstance(info, dict) and {"run_id", "layer", "upstream", "versions", "status",
+            "signature_verified", "stage", "exit_code", "source_prepared", "patches_applied", "compiled",
+            "ipa_generated", "infrastructure_commit", "build_number", "patches", "mode", "input_hashes",
+            "checksums"} <= info.keys(), "Incomplete build metadata")
     require(info["run_id"] == run_id and info["layer"] == data["layer"] and
             info["upstream"] == data["upstream"] and info["versions"] == data["versions"],
             "Run metadata mismatch")
-    require(info["status"] == "verified" and info["signature_verified"], "Build did not pass verification")
+    require(info["status"] == "verified" and info["signature_verified"] is True
+            and info["stage"] == "complete" and type(info["exit_code"]) is int and info["exit_code"] == 0,
+            "Build did not pass verification")
     require(all(info[k] is True for k in ("source_prepared", "patches_applied", "compiled", "ipa_generated")),
             "Incomplete build milestones")
-    require(info["patches"] == [s["id"] for s in data["steps"]] and
-            info["mode"] in data["modes"], "Unexpected patch set or build mode")
+    require(type(info["layer"]) is int and matches(info["infrastructure_commit"], r"[0-9a-f]{40}")
+            and type(info["build_number"]) is int and 1 <= info["build_number"] <= 9999
+            and isinstance(info["patches"], list),
+            "Invalid build metadata")
+    steps = manifest.device_plan(data, info["patches"], info["mode"])
+    require(info["input_hashes"] == {"manifest": digest(manifest.LAYERS / str(data["layer"]) / "cli.json")},
+            "Manifest hash mismatch")
     hashes = info["checksums"]
-    require(set(hashes) <= set(ARTIFACTS) and set(hashes) >= {"Cat.ipa", "build.log", "patch-report.json"},
+    require(isinstance(hashes, dict) and set(hashes) <= set(ARTIFACTS)
+            and set(hashes) >= {"Cat.ipa", "build.log", "patch-report.json"}
+            and (info["mode"] != "release" or "Cat.DSYMs.zip" in hashes),
             "Incomplete artifact hashes")
     hashes = {**hashes, "build-info.json": digest(folder / "build-info.json")}
     expected = "".join(f"{h}  {n}\n" for n, h in hashes.items())
@@ -146,8 +198,12 @@ def verify(folder, data, run_id, app):
     for name, expected_hash in hashes.items():
         require(digest(safe_path(folder, name)) == expected_hash, f"Checksum mismatch: {name}")
     report = read_json(folder / "patch-report.json")
-    require([entry["id"] for entry in report] == info["patches"] and
-            all(entry["status"] == "applied" and entry["files"] for entry in report),
+    require(isinstance(report, list) and len(report) == len(steps) and
+            all(isinstance(entry, dict) and entry.get("id") == step["id"]
+                and entry.get("status") == "applied" and isinstance(entry.get("files"), dict)
+                and entry["files"] and all(matches(value, r"[0-9a-f]{64}") for value in entry["files"].values())
+                and entry.get("script_sha256") == digest(manifest.LAYERS / str(data["layer"]) / step["script"])
+                for entry, step in zip(report, steps)),
             "Incomplete patch report")
     path = folder / "Cat.ipa"
     root = inspect_ipa(path, info, app)

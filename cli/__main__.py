@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,13 +26,14 @@ def parser():
             sub.add_argument("--env-file", type=Path,
                              help="Private dotenv (chmod 600), ignored by Git or outside the repo. Process variables win.")
         if name in ("doctor", "plan", "prepare", "build"):
-            sub.add_argument("--patches", help="exact comma-separated IDs in any order")
+            sub.add_argument("--patches", help="exact comma-separated IDs. See list for device requirements and defaults.")
+        if name in ("doctor", "build"):
+            sub.add_argument("--signing", type=Path, help="directory containing profiles/ for local device builds")
         if name in ("build", "plan"):
             sub.add_argument("--mode", choices=["development", "release"], default="development")
         if name == "build":
             sub.add_argument("--runner", choices=["local", "github"], required=True)
             sub.add_argument("--build-number", type=int, required=True)
-            sub.add_argument("--signing", type=Path)
             sub.add_argument("--github-runner", choices=["hosted", "self-hosted"], default="hosted")
         if name in ("verify", "download"):
             sub.add_argument("--run-id", required=True)
@@ -49,7 +51,8 @@ def list_layers():
         ref = data["upstream"]
         print(data["layer"], data["status"], ref["tag"], ref["commit"])
         for step in data["steps"]:
-            print(" ", step["id"], "required" if step["required"] else "optional", step["title"])
+            role = "required" if step["required"] else "device-required" if step["id"] in data["device_required"] else "optional"
+            print(" ", step["id"], role, "on" if step["default"] else "off", step["title"])
     return layers
 
 
@@ -58,8 +61,52 @@ def plan(data, steps, path=None):
         summary = config.public(product)
     show({"layer": data["layer"], "status": data["status"], "upstream": data["upstream"],
           "versions": data["versions"], "patches": [s["id"] for s in steps],
-          "configuration": summary, "missing": missing})
+          "configuration": summary, "missing": missing,
+          "missing_device_patches": [name for name in data["device_required"]
+                                     if name not in {step["id"] for step in steps}]})
     return missing
+
+
+def doctor(data, steps, path, signing):
+    _, actual, issues = workspace.toolchain(data)
+    source_issues = []
+    try:
+        source = workspace.canonical_submodule()
+        if source is None:
+            source_issues.append("Initialize with git submodule update --init --recursive")
+        else:
+            workspace.check_source(source, data)
+            modules = workspace.git(source, "submodule", "status", "--recursive").splitlines()
+            actual["submodules"] = len(modules)
+            if any(re.match(r"[-+U]", line) for line in modules):
+                source_issues.append("Check recursive submodule pins and initialization")
+            if workspace.git(source, "status", "--porcelain"):
+                source_issues.append("Canonical source has local changes. Preserve them before building.")
+    except (Error, OSError) as exc:
+        source_issues.append(str(exc) if isinstance(exc, Error) else "Cannot inspect Git or upstream")
+    signing_issues = []
+    if not signing:
+        signing_issues.append("Supply --signing with profiles/ to check the seven development profiles")
+    elif not (signing / "profiles").is_dir():
+        signing_issues.append("Missing profiles/ in --signing")
+    if actual["macos"]:
+        try:
+            actual["valid_signing_identities"] = len(verification.signing_identities())
+            if not actual["valid_signing_identities"]:
+                signing_issues.append("No valid code-signing identities in the active keychains")
+        except (Error, OSError):
+            signing_issues.append("Cannot inspect signing identities")
+    show({"actual": actual, "toolchain_issues": issues, "source_issues": source_issues,
+          "signing_issues": signing_issues, "resources": "Peak disk and memory needs unverified"})
+    missing = plan(data, steps, path)
+    if not missing:
+        with config.inputs(steps, path) as (product, assets, _):
+            builder.preflight(assets)
+            if signing and not signing_issues:
+                verification.check_profiles(signing, product["app"], "development")
+                print("Development profiles and common signing identity checked.")
+    require(not missing and not issues and not source_issues and not signing_issues,
+            "Resolve reported prerequisites before building")
 
 
 def interactive():
@@ -67,14 +114,12 @@ def interactive():
     layer = input("Layer: ").strip()
     require(layer in {str(d["layer"]) for d in layers}, "Unknown layer")
     data = manifest.load(layer)
-    if not data["modes"]:
-        print("Reference only")
-        return ["doctor", "--layer", layer]
     ids = []
     for step in data["steps"]:
         enabled = step["default"]
         if not step["required"]:
-            answer = input(f"{step['id']} — {step['title']} [{'Y/n' if enabled else 'y/N'}]: ").strip().lower()
+            role = " (required for devices)" if step["id"] in data["device_required"] else ""
+            answer = input(f"{step['id']} — {step['title']}{role} [{'Y/n' if enabled else 'y/N'}]: ").strip().lower()
             require(answer in ("y", "n", ""), "Expected y or n")
             enabled = answer == "y" if answer else enabled
         if enabled:
@@ -89,8 +134,9 @@ def interactive():
         return args + ["--run-id", input("Run ID: ").strip()]
     args += ["--patches", selection]
     if operation == "build":
-        runner = input("Runner [github/local]: ").strip()
+        runner = input("Runner [local/github]: ").strip()
         mode = input(f"Mode [{' / '.join(data['modes'])}]: ").strip()
+        manifest.device_plan(data, selection, mode)
         args += ["--runner", runner, "--mode", mode, "--build-number", input("Build number: ").strip()]
         if runner == "local":
             args += ["--signing", input("Signing directory: ").strip()]
@@ -141,22 +187,14 @@ def run(args):
             verification.verify(folder, data, args.run_id, config.identity(args.env_file))
             print(f"Verified package and signature: {folder}")
         return
-    if action == "doctor" and data["status"] == "reference":
-        show(data)
-        return
     mode = getattr(args, "mode", "development")
-    steps = manifest.select(data, args.patches, mode)
+    select = manifest.device_plan if action in ("doctor", "build") else manifest.select
+    steps = select(data, args.patches, mode)
     path = args.env_file
     if action == "plan":
         plan(data, steps, path)
     elif action == "doctor":
-        missing = plan(data, steps, path)
-        _, actual, issues = workspace.toolchain(data)
-        show({"actual": actual, "toolchain_issues": issues})
-        if not missing:
-            with config.inputs(steps, path) as (_, assets, _):
-                builder.preflight(assets)
-        require(not missing and not issues, "Missing inputs or incompatible toolchain")
+        doctor(data, steps, path, args.signing)
     elif action == "prepare":
         with workspace.locked(), config.inputs(steps, path) as (product, assets, _):
             builder.preflight(assets)
@@ -166,15 +204,14 @@ def run(args):
             print(f"Patched source: {source}")
     elif action == "build":
         require(0 < args.build_number <= 9999, "Build number must be 1–9999")
-        require(len(steps) == len(data["steps"]), "IPA builds require every patch")
         if args.runner == "github":
             require(not args.signing, "Use protected GitHub environments for remote signing")
             print(github.dispatch(data, steps, args.build_number, mode, args.github_runner, path))
         else:
-            with workspace.locked(build=True), workspace.locked(), config.inputs(steps, path) as (product, assets, _):
+            with workspace.locked(build=True), workspace.locked():
                 signing = args.signing.resolve() if args.signing else None
                 run_id = os.environ.get("GITHUB_RUN_ID") if os.environ.get("GITHUB_ACTIONS") == "true" else None
-                print(builder.build(data, steps, product, assets, mode, args.build_number, signing, run_id))
+                print(builder.build(data, steps, config.inputs(steps, path), mode, args.build_number, signing, run_id))
 
 
 def main():

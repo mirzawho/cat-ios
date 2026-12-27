@@ -57,6 +57,7 @@
     "development",
     "release"
   ],
+  "device_required": ["server", "identity", "name", "logo"],
   "steps": [
     {
       "id": "server",
@@ -118,7 +119,7 @@
       "id": "localization",
       "title": "Bundle Persian and protect initial language",
       "required": false,
-      "default": true,
+      "default": false,
       "requires": [
         "name"
       ],
@@ -132,7 +133,7 @@
       "id": "rtl",
       "title": "Set Persian text direction on selected controls",
       "required": false,
-      "default": true,
+      "default": false,
       "requires": [
         "localization"
       ],

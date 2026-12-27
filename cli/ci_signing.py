@@ -64,8 +64,7 @@ def main():
     os.umask(0o077)
     data = manifest.load(os.environ["CAT_LAYER"])
     mode = os.environ["CAT_MODE"]
-    steps = manifest.select(data, os.environ.get("CAT_PATCHES") or None, mode)
-    require(len(steps) == len(data["steps"]), "All device patches required")
+    steps = manifest.device_plan(data, os.environ.get("CAT_PATCHES") or None, mode)
     require(re.fullmatch(r"[1-9][0-9]{0,3}", os.environ.get("CAT_NUMBER", "")), "Invalid CAT_NUMBER")
     number = int(os.environ["CAT_NUMBER"])
     names = ("CAT_ASSETS_TOKEN", "CAT_PROFILES_B64", "CAT_P12_B64", "CAT_P12_PASSWORD")
@@ -73,19 +72,25 @@ def main():
     missing = [name for name, value in zip(names, values) if not value]
     missing.extend(name for name in ("CAT_ASSETS_REPO", "CAT_ASSETS_ID", "CAT_ASSETS_SHA256", config.KEY_B64)
                    if not os.environ.get(name))
-    require(not missing, "Missing protected inputs: " + ", ".join(missing))
     token, profiles, cert, password = values
     with workspace.locked(build=True), workspace.locked(), \
-            tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
+            builder.record(data, steps, mode, number, os.environ["GITHUB_RUN_ID"]) as (folder, info):
+        require(not missing, "Missing protected inputs: " + ", ".join(missing))
+        stage_inputs(data, steps, token, profiles, cert, password, folder, info)
+
+
+def stage_inputs(data, steps, token, profiles, cert, password, folder, info):
+    with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
         directory = Path(tmp)
         unpack(product_assets(token), directory / "config", r"logo\.png|fa\.strings")
         unpack(base64.b64decode(profiles, validate=True), directory / "profiles", r"[a-zA-Z0-9_.-]+\.mobileprovision")
         with config.inputs(steps, asset_root=directory) as (product, assets, _):
             builder.preflight(assets)
-            sign_and_build(data, steps, product, assets, mode, number, directory, cert, password)
+            info["stage"] = "signing-preflight"
+            sign_and_build(data, steps, product, assets, directory, cert, password, folder, info)
 
 
-def sign_and_build(data, steps, product, assets, mode, number, directory, cert, password):
+def sign_and_build(data, steps, product, assets, directory, cert, password, folder, info):
     p12 = directory / "certificate.p12"
     p12.write_bytes(base64.b64decode(cert, validate=True))
     keychain = str(directory / "cat.keychain-db")
@@ -99,12 +104,22 @@ def sign_and_build(data, steps, product, assets, mode, number, directory, cert, 
         p12.unlink()
         security("set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", token, keychain)
         security("list-keychains", "-d", "user", "-s", keychain, *original)
-        builder.build(data, steps, product, assets, mode, number, directory, os.environ["GITHUB_RUN_ID"])
+        builder.execute(data, steps, product, assets, directory, folder, info)
     finally:
+        failed = sys.exc_info()[0] is not None
         try:
             security("list-keychains", "-d", "user", "-s", *original)
+        except (manifest.Error, OSError, subprocess.SubprocessError):
+            info["keychain_cleanup_failed"] = True
+            if not failed:
+                raise
         finally:
-            security("delete-keychain", keychain)
+            try:
+                security("delete-keychain", keychain)
+            except (manifest.Error, OSError, subprocess.SubprocessError):
+                info["keychain_cleanup_failed"] = True
+                if not failed:
+                    raise
 
 
 if __name__ == "__main__":

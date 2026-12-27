@@ -4,9 +4,10 @@ import sys
 import tempfile
 import uuid
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
-from . import config, patches, strings, verification, workspace
+from . import config, diagnostics, manifest, patches, strings, verification, workspace
 from .manifest import LAYERS, ROOT, Error, matches, require, safe_path
 
 
@@ -17,8 +18,11 @@ def preflight(assets):
         except (OSError, ValueError, Error):
             raise Error("Invalid CAT_LOCALIZATION_STRINGS_FILE") from None
     if "logo_file" in assets:
-        with assets["logo_file"].open("rb") as stream:
-            require(stream.read(8) == b"\x89PNG\r\n\x1a\n", "Invalid CAT_APP_LOGO_FILE")
+        try:
+            with assets["logo_file"].open("rb") as stream:
+                require(stream.read(8) == b"\x89PNG\r\n\x1a\n", "Invalid CAT_APP_LOGO_FILE")
+        except OSError:
+            raise Error("Cannot read CAT_APP_LOGO_FILE") from None
 
 
 def prepare(data, steps, product, assets, directory, report):
@@ -38,80 +42,118 @@ def build_command(bazel, settings, profiles, mode, number, output):
             "--outputBuildArtifactsPath", str(output)]
 
 
-def build(data, steps, product, assets, mode, number, signing, run_id=None):
-    preflight(assets)
-    require(signing and (signing / "profiles").is_dir(), "Missing --signing directory with profiles/")
-    require(len(steps) == len(data["steps"]), "Device builds require all patches")
-    require(not workspace.git(ROOT, "status", "--porcelain"), "Commit infrastructure changes before building")
-    head = workspace.git(ROOT, "rev-parse", "HEAD")
-    bazel, actual, issues = workspace.toolchain(data, download=True)
-    require(not issues, "; ".join(issues))
-    verification.check_profiles(signing, product["app"], mode)
+@contextmanager
+def record(data, steps, mode, number, run_id=None):
+    manifest.check_device_steps(data, steps, mode)
+    require(type(number) is int and 1 <= number <= 9999, "Build number must be 1–9999")
     run_id = run_id or uuid.uuid4().hex
     require(matches(run_id, r"[a-zA-Z0-9_-]{1,80}"), "Invalid run ID")
     folder = safe_path(ROOT, f"build/{data['layer']}/{run_id}")
     folder.mkdir(mode=0o700, parents=True)
     print(f"Run {run_id} → build/{data['layer']}/{run_id}", flush=True)
-    report = folder / "patch-report.json"
     info = {"run_id": run_id, "layer": data["layer"], "upstream": data["upstream"],
-            "versions": data["versions"], "toolchain": actual, "infrastructure_commit": head,
-            "mode": mode, "build_number": number, "configuration": config.public(product),
-            "patches": [], "input_hashes": {},
-            "status": "started", "source_prepared": False, "patches_applied": False,
-            "compiled": False, "ipa_generated": False, "signature_verified": False,
+            "versions": data["versions"], "toolchain": {}, "infrastructure_commit": None,
+            "mode": mode, "build_number": number, "configuration": {},
+            "patches": [s["id"] for s in steps], "input_hashes": {},
+            "status": "started", "stage": "configuration", "exit_code": None,
+            "source_prepared": False, "patches_applied": False, "compiled": False,
+            "ipa_generated": False, "signature_verified": False,
             "installation_verified": False, "connectivity_verified": False, "smoke_tests_verified": False}
-    info["input_hashes"]["manifest"] = config.digest(LAYERS / str(data["layer"]) / "cli.json")
     log = folder / "build.log"
+    metadata = folder / "build-info.json"
+    config.private_file(log, f"Layer {data['layer']} / {mode} / build {number}\n".encode())
+    config.private_file(metadata, json.dumps(info, indent=2).encode())
     try:
-        log.write_text(f"Layer {data['layer']} / {mode} / build {number}\n")
-        # Make.py writes variables.bzl and copies profiles into the checkout.
-        # Isolate the whole build, including Bazel output and action logs.
-        with tempfile.TemporaryDirectory(prefix="build-", dir=workspace.WORK) as tmp:
-            directory = Path(tmp)
-            settings = directory / "config.json"
-            output = directory / "export"
-            source = directory / "source"
-            workspace.checkout(data, source)
-            info["source_prepared"] = True
-            results = patches.apply(source, data, steps, product, assets, report)
-            workspace.verify_layer(source, data["layer"])
-            info["patches"] = [r["id"] for r in results]
-            info["patches_applied"] = True
-            config.write_build_config(product, settings, mode)
-            args = build_command(bazel, settings, signing, mode, number, output)
-            # Upstream output can contain credentials. Persist only controlled milestones.
-            try:
-                with log.open("a") as stream:
-                    print("Source verified and patches applied. Starting Make.py.", file=stream, flush=True)
-                    proc = subprocess.run(args, cwd=source, env=config.child_env(),
-                                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-                    print(f"Make.py exit code {proc.returncode}", file=stream)
-            finally:
-                settings.unlink(missing_ok=True)
-                if (directory / "bazel").exists():
-                    workspace.command([str(bazel), f"--output_user_root={directory / 'bazel'}",
-                                       "shutdown"], source)
-            require(proc.returncode == 0, "Make.py failed; inspect the local runner in a trusted session")
-            info["compiled"] = True
-            ipa = output / "Telegram.ipa"
-            require(ipa.is_file() and not ipa.is_symlink(), "Missing exported IPA")
-            info["ipa_generated"] = True
-            root = verification.inspect_ipa(ipa, info, product["app"])
-            verification.signature(ipa, root, info, product["app"])
-            info["signature_verified"] = True
-            ipa.rename(folder / "Cat.ipa")
-            symbols = output / "Telegram.DSYMs.zip"
-            if symbols.is_file():
-                with zipfile.ZipFile(symbols) as archive:
-                    if any(".dSYM/Contents/Resources/DWARF/" in name for name in archive.namelist()):
-                        require(archive.testzip() is None, "Invalid dSYM archive")
-                        symbols.rename(folder / "Cat.DSYMs.zip")
-            require(mode != "release" or (folder / "Cat.DSYMs.zip").is_file(), "Release dSYMs missing")
-            info["status"] = "verified"
-            verification.checksums(folder, info)
+        info["input_hashes"]["manifest"] = config.digest(LAYERS / str(data["layer"]) / "cli.json")
+        yield folder, info
+        info.update(status="verified", stage="complete")
+        verification.checksums(folder, info)
     except BaseException as exc:
-        info["status"] = "failed"
-        info["failure"] = type(exc).__name__
-        (folder / "build-info.json").write_text(json.dumps(info, indent=2) + "\n")
+        info.update(status="failed", failure=type(exc).__name__)
+        if info["exit_code"] in (None, 0):
+            info["exit_code"] = getattr(exc, "returncode", None) or 1
+        try:
+            metadata.write_text(json.dumps(info, indent=2) + "\n")
+            with log.open("a") as stream:
+                print(f"Failed at {info['stage']} (exit {info['exit_code']})", file=stream)
+        except OSError:
+            print("Could not update failure evidence", file=sys.stderr)
         raise
+
+
+def build(data, steps, inputs, mode, number, signing, run_id=None):
+    with record(data, steps, mode, number, run_id) as (folder, info):
+        with inputs as (product, assets, _):
+            execute(data, steps, product, assets, signing, folder, info)
     return folder
+
+
+def execute(data, steps, product, assets, signing, folder, info):
+    mode = info["mode"]
+    manifest.check_device_steps(data, steps, mode)
+    info["configuration"] = config.public(product)
+    preflight(assets)
+    info["stage"] = "source"
+    require(not workspace.git(ROOT, "status", "--porcelain"), "Commit infrastructure changes before building")
+    info["infrastructure_commit"] = workspace.git(ROOT, "rev-parse", "HEAD")
+    info["stage"] = "toolchain"
+    bazel, info["toolchain"], issues = workspace.toolchain(data, download=True)
+    require(not issues, "; ".join(issues))
+    info["stage"] = "signing-preflight"
+    require(signing and (signing / "profiles").is_dir(), "Missing --signing directory with profiles/")
+    verification.check_profiles(signing, product["app"], mode)
+    info["stage"] = "checkout"
+    # Make.py also writes variables.bzl and profile copies inside the source tree.
+    temp = tempfile.TemporaryDirectory(prefix="build-", dir=workspace.WORK)
+    directory = Path(temp.name)
+    try:
+        source = directory / "source"
+        settings = directory / "config.json"
+        output = directory / "export"
+        workspace.checkout(data, source)
+        info.update(source_prepared=True, stage="patches")
+        patches.apply(source, data, steps, product, assets, folder / "patch-report.json")
+        workspace.verify_layer(source, data["layer"])
+        info.update(patches_applied=True, stage="configuration")
+        config.write_build_config(product, settings, mode)
+        args = build_command(bazel, settings, signing, mode, info["build_number"], output)
+        with (folder / "build.log").open("a") as stream:
+            print("Source verified and patches applied. Starting Make.py.", file=stream)
+            code = diagnostics.run(args, source, folder, product, info)
+            print(f"Make.py exit code {code}", file=stream)
+        require(code == 0, f"Make.py failed at {info['stage']} (exit {code}). Review local diagnostics.")
+        info.update(compiled=True, stage="packaging")
+        ipa = output / "Telegram.ipa"
+        require(ipa.is_file() and not ipa.is_symlink(), "Missing exported IPA")
+        info.update(ipa_generated=True, stage="artifact-verification")
+        root = verification.inspect_ipa(ipa, info, product["app"])
+        info["stage"] = "signature-verification"
+        verification.signature(ipa, root, info, product["app"])
+        info.update(signature_verified=True, stage="artifacts")
+        symbols = output / "Telegram.DSYMs.zip"
+        if symbols.is_file():
+            with zipfile.ZipFile(symbols) as archive:
+                if any(".dSYM/Contents/Resources/DWARF/" in name for name in archive.namelist()):
+                    require(archive.testzip() is None, "Invalid dSYM archive")
+                    symbols.rename(folder / "Cat.DSYMs.zip")
+        require(mode != "release" or (folder / "Cat.DSYMs.zip").is_file(), "Release dSYMs missing")
+        ipa.rename(folder / "Cat.ipa")
+    finally:
+        failed = sys.exc_info()[0] is not None
+        if not failed:
+            info["stage"] = "cleanup"
+        try:
+            if (directory / "bazel").exists():
+                workspace.command([str(bazel), f"--output_user_root={directory / 'bazel'}",
+                                   "shutdown"], directory / "source")
+        except (Error, OSError, subprocess.SubprocessError):
+            info["shutdown_failed"] = True
+            if not failed:
+                raise
+        finally:
+            try:
+                temp.cleanup()
+            except OSError:
+                info["cleanup_failed"] = True
+                if not failed and not info.get("shutdown_failed"):
+                    raise

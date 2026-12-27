@@ -20,10 +20,10 @@ def check_blobs(source, data):
     manifest.require(manifest.read_json(source / "versions.json") == data["versions"], "Version drift")
 
 
-def check_edits(source, data):
+def check_edits(source, data, steps):
     env = {"CAT_SERVER_HOST": "192.0.2.1", "CAT_SERVER_PORT": "30001",
            "CAT_SERVER_DC_ID": "2", "CAT_APP_URL_SCHEME": "cat-test"}
-    with config.inputs(manifest.select(data), config.EXAMPLE, strict=False, environ=env) as (product, _, _):
+    with config.inputs(steps, config.EXAMPLE, strict=False, environ=env) as (product, _, _):
         pass
     catalog = source / strings.ENGLISH
     english = strings.parse(catalog, upstream=True)
@@ -33,25 +33,51 @@ def check_edits(source, data):
     with patch("cli.config.validate_key", return_value="TEST"), patch("cli.strings.validate"), \
             patch("cli.strings.parse", return_value={"Tour.Title1": "Cat"}), \
             patch("subprocess.run", return_value=Mock(returncode=0, stdout="format: png\npixelWidth: 1024\npixelHeight: 1024\nhasAlpha: no")):
-        for step in manifest.select(data):
+        for step in steps:
             script = manifest.LAYERS / str(data["layer"]) / step["script"]
             runpy.run_path(str(script))["apply"](edits, product,
                                                  {"strings_file": catalog, "logo_file": Mock(read_bytes=lambda: b""),
                                                   "rsa_public_key_file": None})
     build = edits.read("Telegram/BUILD")
+    ids = [step["id"] for step in steps]
     manifest.require("cat-test" in build and "alternate_icons = []" in build and
-                     "Telegram-iOS/fa.lproj/Localizable.strings" in build, "Resource edits incomplete")
+                     build.count('entitlements = ":ShareExtensionEntitlements.entitlements"') == 6,
+                     "Identity or icon edits incomplete")
+    manifest.require(("Telegram-iOS/fa.lproj/Localizable.strings" in build) == ("localization" in ids),
+                     "Unexpected catalog selection")
+    for name in ("DefaultPresentationStrings.swift", "AuthorizationSequenceSplashController.swift",
+                 "AuthorizationSequencePhoneEntryControllerNode.swift", "ChatTextInputPanelNode.swift"):
+        expected = "rtl" if name in ("AuthorizationSequencePhoneEntryControllerNode.swift",
+                                     "ChatTextInputPanelNode.swift") else "localization"
+        manifest.require(any(path.endswith(name) for path in edits.files) == (expected in ids),
+                         f"Unexpected edit to {name}")
+    network = edits.read("submodules/TelegramCore/Sources/Network/Network.swift")
+    manifest.require('ip: "192.0.2.1", port: 30001' in network and "MtProtoKitEngine(context: context)" in network
+                     and "MTBackupAddressSignals.fetchBackupIps" not in network, "Unexpected network setup")
+    auth = edits.read("submodules/MtProtoKit/Sources/MTDatacenterAuthMessageService.m")
+    manifest.require('initWithPublicKey:@"TEST"' in auth and "serverPublicKeyFingerprints" in auth,
+                     "Unexpected RSA selection")
+    manifest.require("_catRouteAllowed" in edits.read("submodules/MtProtoKit/Sources/MTTcpConnection.m"),
+                     "Missing route guard")
+    manifest.require('"image-name": "Cat.png"' in edits.read("Telegram/Telegram-iOS/Telegram.icon/icon.json"),
+                     "Unexpected Icon Composer artwork")
     manifest.require("return 233" in edits.read(manifest.SERIALIZATION), "Unexpected layer declaration")
-    print(f"Layer {data['layer']}: {len(data['blobs'])} pins and {len(data['steps'])} in-memory steps checked")
+    print(f"Layer {data['layer']}: {len(data['blobs'])} pins, checked {','.join(ids)}")
     return edits
+
+
+def check_plans(source, data):
+    check_blobs(source, data)
+    check_edits(source, data, manifest.device_plan(data))
+    full = ",".join(step["id"] for step in data["steps"])
+    check_edits(source, data, manifest.device_plan(data, full))
 
 
 def main():
     if len(sys.argv) == 2:
         source = Path(sys.argv[1]).resolve()
         data = manifest.load(233)
-        check_blobs(source, data)
-        check_edits(source, data)
+        check_plans(source, data)
         return
     for data in manifest.discover():
         with tempfile.TemporaryDirectory() as folder:
@@ -62,9 +88,7 @@ def main():
                 url = f"https://raw.githubusercontent.com/TelegramMessenger/Telegram-iOS/{data['upstream']['commit']}/{file}"
                 with urllib.request.urlopen(url, timeout=20) as result:
                     path.write_bytes(result.read(4_000_000))
-            check_blobs(source, data)
-            if data["steps"]:
-                check_edits(source, data)
+            check_plans(source, data)
 
 
 if __name__ == "__main__":

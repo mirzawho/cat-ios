@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cli import builder, ci_signing, config, manifest, workspace
+from cli import builder, ci_signing, config, diagnostics, manifest, workspace
 from cli.manifest import Error
 
 
@@ -133,7 +133,7 @@ class Configuration(unittest.TestCase):
         with config.inputs(self.steps, environ=env, asset_root=self.root) as (_, files, _):
             self.assertEqual(set(files), {"rsa_public_key_file"})
         for key in ("CAT_LOCALIZATION_STRINGS_FILE", "CAT_APP_LOGO_FILE"):
-            with self.assertRaisesRegex(Error, key), config.inputs(manifest.select(self.data),
+            with self.assertRaisesRegex(Error, key), config.inputs(manifest.select(self.data, "server,identity,name,logo,localization"),
                                                                   environ={**self.env, key: "../bad"}):
                 pass
         for key, bad in (("CAT_APP_API_ID", "-1"), ("CAT_SERVER_DC_ID", "0"), ("CAT_SERVER_PORT", "65536"),
@@ -193,13 +193,23 @@ class Configuration(unittest.TestCase):
                           self.env["CAT_SERVER_RSA_SHA256"]):
                 self.assertNotIn(value, result.stdout + result.stderr)
 
+    def test_preflight_failure_has_evidence(self):
+        steps = manifest.device_plan(self.data)
+        with patch.object(builder, "ROOT", self.root), self.assertRaisesRegex(Error, "CAT_SERVER_HOST"):
+            builder.build(self.data, steps, config.inputs(steps, config.EXAMPLE, environ={}),
+                          "development", 1, None, "missing")
+        folder = self.root / "build/233/missing"
+        info = json.loads((folder / "build-info.json").read_text())
+        self.assertEqual((info["status"], info["stage"], info["exit_code"]), ("failed", "configuration", 1))
+        self.assertFalse(info["compiled"])
+        self.assertFalse((folder / "Cat.ipa").exists())
+
     def test_private_build_cleanup_on_make_failure(self):
         work = self.root / ".work"
         work.mkdir()
         (self.root / "profiles").mkdir()
         (self.key.parent / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
-        (self.key.parent / "fa.strings").write_text('"test" = "value";')
-        steps = manifest.select(self.data)
+        steps = manifest.device_plan(self.data)
 
         def make(args, **kwargs):
             path = Path(args[args.index("--configurationPath") + 1])
@@ -210,7 +220,18 @@ class Configuration(unittest.TestCase):
             generated = kwargs["cwd"] / "build-input/configuration-repository/variables.bzl"
             generated.parent.mkdir(parents=True)
             generated.write_text(self.env["CAT_APP_API_HASH"])
-            return Mock(returncode=1)
+            (path.parent / "bazel").mkdir()
+            output = (f"{kwargs['cwd']}/App.swift:12:3: error: cannot find type 'Widget' in scope\n"
+                      "submodules/TelegramCore/Sources/Network/Network.swift:421:7: error: cannot find foo\n"
+                      f"error: {self.env['CAT_APP_API_HASH'].upper()} {self.env['CAT_APP_URL_SCHEME'].upper()}\n"
+                      f"error: {self.env['CAT_APP_BUNDLE_ID'].upper()}\n"
+                      "error: failure [/Users/private/other/path]\n"
+                      f"error: {self.env['CAT_APP_API_HASH']} {self.env['CAT_SERVER_HOST']}\n"
+                      f"error: {self.root}/private/signing\n"
+                      f"error: {self.env['CAT_APP_BUNDLE_ID']} {self.env['CAT_APP_TEAM_ID']}\n"
+                      "error: password=private-value\n").encode() + self.pem
+            process = Mock(returncode=17, stdout=io.BytesIO(output))
+            return nullcontext(process)
 
         with config.inputs(steps, environ=self.env, asset_root=self.root) as (product, assets, _):
             with patch.object(builder, "ROOT", self.root), patch.object(workspace, "WORK", work), \
@@ -218,19 +239,61 @@ class Configuration(unittest.TestCase):
                     patch("cli.workspace.checkout", side_effect=lambda data, source: source.mkdir()), \
                     patch("cli.workspace.toolchain", return_value=("bazel", {}, [])), \
                     patch("cli.workspace.verify_layer"), patch("cli.verification.check_profiles"), \
-                    patch("cli.patches.apply", return_value=[]), patch("cli.builder.subprocess.run", side_effect=make), \
-                    patch.dict(os.environ, self.env), self.assertRaisesRegex(Error, "Make.py failed"):
-                builder.build(self.data, steps, product, assets, "development", 1, self.root, "run")
+                    patch("cli.patches.apply", return_value=[]), patch("cli.diagnostics.subprocess.Popen", side_effect=make), \
+                    patch("cli.workspace.command", side_effect=Error("shutdown failed")), \
+                    patch.dict(os.environ, {**self.env, "GITHUB_ACTIONS": "false"}), \
+                    self.assertRaisesRegex(Error, "Make.py failed"):
+                builder.build(self.data, steps, nullcontext((product, assets, [])), "development", 1, self.root, "run")
         self.assertEqual(list(work.iterdir()), [])
-        for file in (self.root / "build/233/run").iterdir():
+        folder = self.root / "build/233/run"
+        info = json.loads((folder / "build-info.json").read_text())
+        self.assertEqual((info["stage"], info["exit_code"]), ("swift", 17))
+        self.assertTrue(info["shutdown_failed"])
+        self.assertFalse(info["compiled"])
+        log = folder / "diagnostics.log"
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertIn("App.swift:12:3: error: cannot find type", log.read_text())
+        self.assertIn("Network/Network.swift:421:7: error: cannot find foo", log.read_text())
+        self.assertNotIn("/Users/private", log.read_text())
+        self.assertNotIn("cannot find type", (folder / "build.log").read_text())
+        for file in folder.iterdir():
+            self.assertNotIn(str(self.root), file.read_text())
+            self.assertNotIn("private-value", file.read_text())
+            self.assertNotIn("PUBLIC KEY", file.read_text())
             for value in self.env.values():
                 if len(value) >= 8:
-                    self.assertNotIn(value, file.read_text())
+                    self.assertNotIn(value.lower(), file.read_text().lower())
+
+    def test_ci_diagnostics_never_export_compiler_text(self):
+        info = {}
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}):
+            code = diagnostics.run([sys.executable, "-c",
+                                    "import sys; print('Test.m:7: error: synthetic', file=sys.stderr); sys.exit(4)"],
+                                   self.root, self.root, {}, info)
+        self.assertEqual((code, info["stage"]), (4, "objective-c"))
+        self.assertFalse((self.root / "diagnostics.log").exists())
+
+    def test_ci_rejects_incomplete_plan_before_secrets(self):
+        env = {"GITHUB_ACTIONS": "true", "CAT_LAYER": "233", "CAT_MODE": "development",
+               "CAT_PATCHES": "server,identity"}
+        with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(Error, "device patches"):
+            ci_signing.main()
+
+    def test_ci_missing_protected_inputs_records_preflight_failure(self):
+        env = {"GITHUB_ACTIONS": "true", "CAT_LAYER": "233", "CAT_MODE": "development",
+               "GITHUB_RUN_ID": "456", "CAT_NUMBER": "1"}
+        with patch.dict(os.environ, env, clear=True), patch.object(builder, "ROOT", self.root), \
+                patch("cli.workspace.locked", side_effect=lambda **kwargs: nullcontext()), \
+                self.assertRaisesRegex(Error, "Missing protected inputs"):
+            ci_signing.main()
+        info = json.loads((self.root / "build/233/456/build-info.json").read_text())
+        self.assertEqual((info["stage"], info["status"]), ("configuration", "failed"))
+        self.assertFalse(info["source_prepared"])
 
     def test_ci_staging_and_cleanup(self):
-        product = archive({"logo.png": b"\x89PNG\r\n\x1a\n", "fa.strings": b'"test" = "value";'})
+        product = archive({"logo.png": b"\x89PNG\r\n\x1a\n"})
         env = {**self.env, config.KEY_B64: self.encoded, "GITHUB_ACTIONS": "true",
-               "CAT_LAYER": "233", "CAT_MODE": "development", "CAT_NUMBER": "1",
+               "CAT_LAYER": "233", "CAT_MODE": "development", "CAT_NUMBER": "1", "GITHUB_RUN_ID": "123",
                "CAT_ASSETS_REPO": "example/assets", "CAT_ASSETS_ID": "1", "CAT_ASSETS_SHA256": "test",
                "CAT_ASSETS_TOKEN": "test", "CAT_P12_B64": "test", "CAT_P12_PASSWORD": "test",
                "CAT_PROFILES_B64": base64.b64encode(archive({})).decode(), "RUNNER_TEMP": str(self.root)}
@@ -238,11 +301,14 @@ class Configuration(unittest.TestCase):
         def fail(data, steps, config_data, assets, *args):
             self.assertEqual(assets["rsa_public_key_file"].read_bytes(), self.pem)
             self.assertEqual(config_data["server"]["dc_id"], 2)
-            self.assertFalse((args[2] / "config.json").exists())
-            self.assertFalse((args[2] / ".env").exists())
+            self.assertEqual(steps, manifest.device_plan(data))
+            self.assertNotIn("strings_file", assets)
+            self.assertFalse((args[0] / "config.json").exists())
+            self.assertFalse((args[0] / ".env").exists())
             self.staged = list(assets.values())
             raise RuntimeError("stop before signing")
         with patch.dict(os.environ, env, clear=True), patch.object(config, "ROOT", self.root), \
+                patch.object(builder, "ROOT", self.root), \
                 patch("cli.workspace.locked", side_effect=lambda **kwargs: nullcontext()), \
                 patch("cli.ci_signing.product_assets", return_value=product), \
                 patch("cli.ci_signing.sign_and_build", side_effect=fail), self.assertRaisesRegex(RuntimeError, "stop"):
