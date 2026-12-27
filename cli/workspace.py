@@ -1,24 +1,30 @@
 import fcntl
 import os
-import platform
 import re
-import shutil
 import subprocess
-import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urljoin
 
-from .config import child_env, digest
+from .config import child_env
 from .manifest import Error, REPOSITORY, ROOT, SERIALIZATION, load, read_json, require, safe_path
 
 WORK = ROOT / ".work"
 DEFAULT_LAYER = 233
 
 
-def command(args, cwd=ROOT):
+def public_env():
+    keys = ("HOME", "PATH", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "TMPDIR")
+    return {k: os.environ[k] for k in keys if k in os.environ}
+
+
+def command(args, cwd=ROOT, *, env=None):
+    if env is None:
+        env = public_env() if args[0] == "git" else child_env()
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
-                            env={**child_env(), "GIT_TERMINAL_PROMPT": "0"})
+                            env={**env, "GIT_TERMINAL_PROMPT": "0",
+                                 "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"})
     if result.returncode:
         reason = "DNS resolution failed" if "Could not resolve host" in result.stderr else "check access and inputs"
         operation = args[5] if args[0] == "git" and args[1] == "-c" else args[1].split("=", 1)[0]
@@ -63,6 +69,16 @@ def verify_layer(source, layer):
     require(found == [str(layer)], f"Expected currentLayer() = {layer}, got {found}")
 
 
+def configured_urls(path):
+    try:
+        entries = git(path, "config", "--local", "--get-regexp", r"^submodule\..*\.url$").splitlines()
+    except Error as exc:
+        if getattr(exc, "returncode", None) != 1:
+            raise
+        return {}
+    return dict(line.split(" ", 1) for line in entries)
+
+
 def canonical_submodule():
     """Validate the parent pin even when the submodule has not been initialized."""
     path = safe_path(ROOT, "Telegram-iOS")
@@ -74,6 +90,8 @@ def canonical_submodule():
     require(sorted(modules) == ["submodule.Telegram-iOS.path=Telegram-iOS",
                                 f"submodule.Telegram-iOS.url={REPOSITORY}"],
             "Unexpected .gitmodules configuration")
+    configured = configured_urls(ROOT).get("submodule.Telegram-iOS.url")
+    require(configured in (None, REPOSITORY), "Untrusted configured Telegram-iOS URL")
     if not (path / ".git").exists():
         require(not path.exists() or not any(path.iterdir()), "Telegram-iOS contains an unregistered tree")
         return None
@@ -140,75 +158,75 @@ def new_workspace(data):
     return Path(tempfile.mkdtemp(prefix=f"layer-{data['layer']}-", dir=WORK))
 
 
-def mac_tools(actual, issues):
-    for tool in ("git", "xcode-select", "xcodebuild", "xcrun", "security", "codesign", "ditto",
-                 "sips", "openssl", "curl", "plutil"):
-        if not shutil.which(tool):
-            issues.append(f"Missing tool: {tool}")
-    actual["installed_xcode"] = []
-    for app in sorted(Path("/Applications").glob("Xcode*.app")):
-        try:
-            version = command(["plutil", "-extract", "CFBundleShortVersionString", "raw",
-                               str(app / "Contents/Info.plist")])
-            if re.fullmatch(r"[0-9.]+", version):
-                actual["installed_xcode"].append(version)
-        except (Error, OSError):
-            issues.append("Cannot inspect an installed Xcode")
-    actual["developer_dir"] = "DEVELOPER_DIR" if os.environ.get("DEVELOPER_DIR") else "xcode-select"
-    try:
-        active = Path(command(["xcode-select", "-p"]))
-        actual["active_xcode"] = "custom"
-        if active.parent.parent.parent == Path("/Applications") and re.fullmatch(
-                r"Xcode[-0-9.]*\.app", active.parent.parent.name):
-            actual["active_xcode"] = active.parent.parent.name
-        actual["xcode"] = command(["xcodebuild", "-version"]).splitlines()[0].removeprefix("Xcode ")
-        actual["ios_sdks"] = re.findall(r"-sdk (iphoneos[0-9.]+)", command(["xcodebuild", "-showsdks"]))
-        if not actual["ios_sdks"]:
-            issues.append("Missing iOS device SDK")
-    except (Error, OSError, IndexError):
-        issues.append("Check xcode-select and Xcode setup or set DEVELOPER_DIR")
-    try:
-        actual["memory_gib"] = round(int(command(["sysctl", "-n", "hw.memsize"])) / 2**30, 1)
-    except (Error, OSError, ValueError):
-        actual["memory_gib"] = None
+def inspect_dependencies(source, origin):
+    """Inspect initialized children before allowing Git to populate missing ones."""
+    require(not git(source, "status", "--porcelain", "--ignore-submodules=none", "--untracked-files=all"),
+            "Upstream checkout has local changes. Preserve them before setup.")
+    if not (source / ".gitmodules").is_file():
+        return 0, False
+    entries = dict(line.split("=", 1) for line in git(source, "config", "--file", ".gitmodules", "--list").splitlines())
+    configured = configured_urls(source)
+    count, missing = 0, False
+    for key, relative in entries.items():
+        if not key.startswith("submodule.") or not key.endswith(".path"):
+            continue
+        child = safe_path(source, relative)
+        url_key = key.removesuffix(".path") + ".url"
+        url = entries[url_key]
+        if url.startswith(("./", "../")):
+            url = urljoin(origin + "/", url)
+        require(url.startswith("https://github.com/") and configured.get(url_key, url) == url,
+                "Untrusted dependency URL")
+        count += 1
+        if not (child / ".git").exists():
+            require(not child.exists() or not any(child.iterdir()), "Unregistered dependency directory is not empty")
+            missing = True
+            continue
+        require(git(child, "remote", "get-url", "origin") == url, "Untrusted dependency origin")
+        require(git(child, "rev-parse", "HEAD") == git(source, "rev-parse", "HEAD:" + relative),
+                "Dependency HEAD does not match the pinned Gitlink")
+        nested_count, nested_missing = inspect_dependencies(child, url)
+        count += nested_count
+        missing |= nested_missing
+    return count, missing
 
 
-def toolchain(data, download=False):
-    versions = data["versions"]
-    bazel, sha = versions["bazel"].split(":")
-    name = f"bazel-{bazel}-darwin-arm64"
-    path = safe_path(WORK, name)
-    issues = []
-    actual = {"xcode": None, "bazel": None, "macos": platform.mac_ver()[0],
-              "architecture": platform.machine(), "python": platform.python_version(),
-              "free_gib": round(shutil.disk_usage(ROOT).free / 2**30, 1),
-              "bazel_on_path": bool(shutil.which("bazel"))}
-    if sys.version_info < (3, 9):
-        issues.append("Python 3.9 or newer required")
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        issues.append("Apple Silicon macOS required")
-    else:
-        mac_tools(actual, issues)
-        if actual["xcode"] != versions["xcode"]:
-            issues.append(f"Xcode {versions['xcode']} required. Select it with DEVELOPER_DIR")
-        if actual["macos"].split(".")[0] != versions["macos"]:
-            issues.append(f"macOS {versions['macos']} required")
-    if not path.exists() and download and not issues:
-        with tempfile.NamedTemporaryFile(dir=WORK) as tmp:
-            command(["curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
-                     "--output", tmp.name, f"https://github.com/bazelbuild/bazel/releases/download/{bazel}/{name}"])
-            require(digest(Path(tmp.name)) == sha, "Bazel download digest mismatch")
-            with path.open("xb") as out:
-                out.write(Path(tmp.name).read_bytes())
-            path.chmod(0o700)
-    if not path.is_file():
-        issues.append(f"Missing pinned {name}")
-    elif digest(path) != sha:
-        issues.append("Bazel SHA-256 mismatch")
-    elif not os.access(path, os.X_OK):
-        issues.append("Pinned Bazel is not executable")
-    else:
-        actual["bazel"] = command([str(path), "--version"]).removeprefix("bazel ")
-        if actual["bazel"] != bazel:
-            issues.append("Bazel version mismatch")
-    return path, actual, issues
+def source_state(data):
+    source = canonical_submodule()
+    if source is None:
+        return "missing", 0
+    ref = data["upstream"]
+    require(git(source, "rev-parse", "HEAD") == ref["commit"],
+            "Selected layer differs from the canonical Gitlink. Preserve the current checkout.")
+    require(git(source, "hash-object", "--no-filters", ".gitmodules") == data["blobs"][".gitmodules"],
+            "Upstream dependency declarations differ from the pinned manifest")
+    count, missing = inspect_dependencies(source, ref["repository"])
+    if not git(source, "tag", "-l", ref["tag"]):
+        return "missing-release-tag", count
+    check_source(source, data)
+    return ("missing-dependencies" if missing else "ready"), count
+
+
+def setup_source(data):
+    """Called under the workspace lock after explicit authorization for Git downloads."""
+    state, _ = source_state(data)
+    if state == "ready":
+        return
+    if state == "missing":
+        require(data["upstream"]["commit"] == load(DEFAULT_LAYER)["upstream"]["commit"],
+                "Cannot switch the canonical submodule to another layer")
+        git(ROOT, "submodule", "update", "--init", "--checkout", "--", "Telegram-iOS")
+        state, _ = source_state(data)
+    source = canonical_submodule()
+    if state == "missing-release-tag":
+        tag = "refs/tags/" + data["upstream"]["tag"]
+        git(source, "fetch", "--no-tags", "--depth=1", "origin", f"{tag}:{tag}")
+        state, _ = source_state(data)
+    if state == "missing-dependencies":
+        git(source, "submodule", "update", "--init", "--recursive", "--checkout", "--jobs", "2")
+    require(source_state(data)[0] == "ready", "Incomplete upstream setup")
+
+
+def toolchain(data, **options):
+    from .toolchain import discover
+    return discover(data, **options)

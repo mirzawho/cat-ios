@@ -179,6 +179,9 @@ class Tooling(unittest.TestCase):
         self.assertTrue((ref / ".git").is_file())
         (ref / "versions.json").write_text("owner edit")
         with patch.object(workspace, "ROOT", self.root), patch.object(workspace, "load", return_value=self.data):
+            with self.assertRaisesRegex(Error, "local changes"):
+                workspace.setup_source(self.data)
+            self.assertEqual((ref / "versions.json").read_text(), "owner edit")
             for name in ("first", "second"):
                 dest = self.root / name
                 workspace.checkout(self.data, dest)
