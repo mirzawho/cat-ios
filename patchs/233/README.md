@@ -4,7 +4,7 @@ Unverified. release-13.2 resolves to 24638bc69bd083981b178dd1e7f921eebbf7fc46. S
 
 ## Step contracts
 
-The ordered steps, input fields, defaults and dependencies live in cli.json. Each step runs once on a clean source. Missing or ambiguous anchors, no-op changes and unexpected resource states fail. File hashes in patch-report.json record each step's output before later steps edit the same file.
+The ordered steps, input fields, defaults and dependencies live in cli.json. The development IPA uses server,identity,name,logo by default. Prepare may use server,identity for diagnosis. Localization requires name and a complete catalog. RTL requires localization. Release remains gated on all six steps and runtime verification. Each step runs once on a clean source. Missing or ambiguous anchors, no-op changes and unexpected resource states fail. File hashes in patch-report.json record each step's output before later steps edit the same file.
 
 | Step | Scope and precondition | Expected result |
 |---|---|---|
@@ -14,6 +14,10 @@ The ordered steps, input fields, defaults and dependencies live in cli.json. Eac
 | logo | Telegram.icon/icon.json with Plane and Oval layers, opaque PNG, alternate icon target. | One Cat.png layer and no registered alternate icons. Validate with actool and a device before approval. |
 | localization | AppStringResources, DefaultPresentationStrings, RMIntro, AuthorizationSequenceSplashController, Network, Localizations and ManagedLocalizationUpdatesOperations. Require complete catalog and matching Tour.Title1. | Persian bundle and launch UI, fa API default, explicit selection kept, fa sync ignored. |
 | rtl | AuthorizationSequencePhoneEntryControllerNode and ChatTextInputPanelNode. Require Persian localization. | Scoped direction for country control, phone fields and composer placeholder. |
+
+## Preparation evidence
+
+Run `python3 -m tests.upstream_check Telegram-iOS` to check pinned blobs and both plans without private inputs. A successful prepare produces a private patched checkout and per-step report. Check the four applied IDs, English defaults, unchanged RTL controls, configured scheme and Cat.png layer. Upstream generates empty language placeholders including fa. Only the optional localization patch replaces that placeholder with a real catalog.
 
 ## Network boundary
 

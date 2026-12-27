@@ -1,12 +1,15 @@
 import copy
+import hashlib
 import io
 import json
 import plistlib
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -22,10 +25,10 @@ class Tooling(unittest.TestCase):
         self.data = manifest.load(233)
         self.product = {"app": {}, "server": {}, "localization": {}}
 
-    def test_discovery_and_reference(self):
-        self.assertIn(230, [d["layer"] for d in manifest.discover()])
-        with self.assertRaises(Error):
-            manifest.select(manifest.load(230))
+    def test_discovery(self):
+        self.assertEqual([d["layer"] for d in manifest.discover()], [233])
+        self.assertEqual(self.data["status"], "unverified")
+        self.assertEqual(self.data["upstream"]["commit"], "24638bc69bd083981b178dd1e7f921eebbf7fc46")
 
     def test_invalid_manifest(self):
         for field, value in (("id", "identity"), ("script", "../test.py"),
@@ -48,14 +51,39 @@ class Tooling(unittest.TestCase):
                           "identity,server,server"):
             with self.assertRaises(Error):
                 manifest.select(self.data, selection)
+        minimal = ["server", "identity", "name", "logo"]
+        self.assertEqual([s["id"] for s in manifest.device_plan(self.data)], minimal)
+        self.assertEqual([s["id"] for s in manifest.device_plan(self.data, "logo,name,identity,server")], minimal)
+        for suffix in ("localization", "localization,rtl"):
+            self.assertEqual([s["id"] for s in manifest.device_plan(self.data, ",".join(minimal) + "," + suffix)],
+                             minimal + suffix.split(","))
+        for selection in ("server,identity", "server,identity,name", "server,identity,logo",
+                          "server,identity,name,logo,rtl", "server,identity,name,logo,name",
+                          "server,identity,name,logo,bad", list(reversed(minimal)), [None]):
+            with self.assertRaises(Error):
+                manifest.device_plan(self.data, selection)
         with self.assertRaisesRegex(Error, "runtime-verified"):
-            manifest.select(self.data, mode="release")
+            manifest.device_plan(self.data, ",".join(minimal + ["localization", "rtl"]), "release")
+
+    def test_incomplete_device_plan_fails_before_dispatch_or_preflight(self):
+        steps = manifest.select(self.data, "server,identity")
+        with self.assertRaisesRegex(Error, "device patches"):
+            builder.build(self.data, steps, None, "development", 1, None)
+        with self.assertRaisesRegex(Error, "device patches"):
+            github.dispatch(self.data, steps, 1, "development", "hosted")
+        result = subprocess.run([sys.executable, "-m", "cli", "build", "--layer", "233", "--runner", "local",
+                                 "--patches", "server,identity", "--build-number", "1"], capture_output=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(b"device patches", result.stderr)
 
     def test_plan_is_read_only(self):
         result = subprocess.run([sys.executable, "-m", "cli", "plan", "--layer", "233",
                                  "--env-file", str(config.EXAMPLE)], capture_output=True, check=True,
                                 env=config.child_env())
-        self.assertIn("CAT_SERVER_HOST", json.loads(result.stdout)["missing"])
+        plan = json.loads(result.stdout)
+        self.assertIn("CAT_SERVER_HOST", plan["missing"])
+        self.assertNotIn("CAT_LOCALIZATION_STRINGS_FILE", plan["missing"])
+        self.assertEqual(plan["patches"], ["server", "identity", "name", "logo"])
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_missing_inputs_and_invalid_config(self):
@@ -166,39 +194,142 @@ class Tooling(unittest.TestCase):
         self.assertIsNone(strings.arguments("%1$@ %d"))
         self.assertNotEqual(strings.arguments("%2$@ %1$d"), strings.arguments("%@ %d"))
 
+    def test_reuse_only_matching_dependency_with_separate_objects(self):
+        ref = self.root / "reference"
+        source = self.root / "source"
+        path = "deps/test"
+        local = ref / path
+        local.mkdir(parents=True)
+        source.mkdir()
+        url = "https://example.invalid/test.git"
+        workspace.git(local, "init", "-q")
+        workspace.git(local, "remote", "add", "origin", url)
+        (local / "file").write_text("upstream")
+        workspace.git(local, "add", "file")
+        workspace.git(local, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
+        sha = workspace.git(local, "rev-parse", "HEAD")
+        (local / "file").write_text("owner change")
+        workspace.git(source, "init", "-q")
+        (source / ".gitmodules").write_text(f'[submodule "test"]\npath = {path}\nurl = {url}\n')
+        workspace.git(source, "add", ".gitmodules")
+        workspace.git(source, "update-index", "--add", "--cacheinfo", f"160000,{sha},{path}")
+        workspace.git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
+        workspace.git(local, "remote", "set-url", "origin", "https://example.invalid/other.git")
+        workspace.reuse_submodules(source, ref)
+        self.assertFalse((source / path).exists())
+        workspace.git(local, "remote", "set-url", "origin", url)
+        workspace.reuse_submodules(source, ref)
+        workspace.git(source, "submodule", "update", "--init", "--recursive")
+        self.assertEqual((source / path / "file").read_text(), "upstream")
+        self.assertEqual((local / "file").read_text(), "owner change")
+        self.assertEqual(workspace.git(source / path, "rev-parse", "HEAD"), sha)
+        self.assertEqual(workspace.git(source / path, "remote", "get-url", "origin"), url)
+        self.assertFalse((source / path / ".git/objects/info/alternates").exists())
+
     def test_make_flags(self):
         args = builder.build_command("bazel", self.root / "config.json", "signing", "development", 7, "export")
         self.assertIn(str(self.root / "bazel"), args)
         self.assertIn("debug_arm64", args)
         self.assertIn("--outputBuildArtifactsPath", args)
         self.assertFalse(any("override" in value.lower() for value in args))
+        self.assertFalse(set(args) & {"--cacheDir", "--cacheHost", "--disableExtensions"})
+
+    def test_development_profiles_cover_every_target(self):
+        app = {"bundle_id": "example.test", "team_id": "TESTTEAM00"}
+        profiles = self.root / "profiles"
+        profiles.mkdir()
+        fingerprint = hashlib.sha1(b"fixture").hexdigest().upper()
+        fixtures = {}
+        for name in ("", *verification.EXTENSIONS):
+            suffix = "." + name if name else ""
+            file = profiles / f"test{suffix}.mobileprovision"
+            file.touch()
+            entitlements = {"application-identifier": "TESTTEAM00.example.test" + suffix,
+                            "com.apple.developer.team-identifier": app["team_id"],
+                            "com.apple.security.application-groups": ["group.example.test"],
+                            "get-task-allow": True}
+            if not name:
+                entitlements["aps-environment"] = "development"
+            fixtures[file] = {"ExpirationDate": datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(days=1),
+                              "ProvisionedDevices": ["fixture"], "DeveloperCertificates": [b"fixture"],
+                              "Entitlements": entitlements}
+        with patch("cli.verification.signing_identities", return_value={fingerprint}), \
+                patch("cli.verification.profile", side_effect=fixtures.get):
+            verification.check_profiles(self.root, app, "development")
+            fixtures[file]["ProvisionedDevices"] = ["other"]
+            with self.assertRaisesRegex(Error, "common registered device"):
+                verification.check_profiles(self.root, app, "development")
+            fixtures[file]["ProvisionedDevices"] = ["fixture"]
+            fixtures[file]["DeveloperCertificates"] = [b"other"]
+            with self.assertRaisesRegex(Error, "common signing identity"):
+                verification.check_profiles(self.root, app, "development")
+            file.unlink()
+            with self.assertRaisesRegex(Error, "Missing provisioning"):
+                verification.check_profiles(self.root, app, "development")
+
+    def test_executable_rejects_simulator_or_wrong_cpu(self):
+        for platform, cpu in (("iPhoneSimulator", 0x0100000c), ("iPhoneOS", 0x01000007)):
+            plist = {"CFBundleExecutable": "Test", "CFBundleSupportedPlatforms": [platform]}
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as out:
+                out.writestr("Test", struct.pack("<IIII", 0xfeedfacf, cpu, 0, 2))
+            with zipfile.ZipFile(archive) as package, self.assertRaises(Error):
+                verification.check_executable(package, "", plist)
 
     def test_artifact_verification(self):
         app = {"name": "Cat", "bundle_id": "example.test", "url_scheme": "cat-test", "team_id": "TESTTEAM00"}
         info = {"layer": 233, "run_id": "run", "upstream": self.data["upstream"],
+                "infrastructure_commit": "a" * 40, "stage": "complete", "exit_code": 0,
                 "source_prepared": True, "patches_applied": True, "compiled": True, "ipa_generated": True,
                 "versions": self.data["versions"], "configuration": {},
-                "patches": [s["id"] for s in self.data["steps"]], "status": "verified",
+                "input_hashes": {"manifest": config.digest(manifest.LAYERS / "233/cli.json")},
+                "patches": [s["id"] for s in manifest.device_plan(self.data)], "status": "verified",
                 "signature_verified": True, "build_number": 7, "mode": "development"}
         plist = {"CFBundleIdentifier": app["bundle_id"], "CFBundleDisplayName": "Cat",
                  "CFBundleName": "Cat", "CFBundleShortVersionString": "13.2", "CFBundleVersion": "7",
                  "CFBundleURLTypes": [{"CFBundleURLSchemes": ["cat-test"]}],
                  "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconName": "Telegram"}}}
         ipa = self.root / "Cat.ipa"
+        executable = struct.pack("<IIII", 0xfeedfacf, 0x0100000c, 0, 2)
+        device = {"CFBundleExecutable": "Test", "CFBundleSupportedPlatforms": ["iPhoneOS"]}
+        plist.update(device)
         with zipfile.ZipFile(ipa, "w") as archive:
             archive.writestr("Payload/Test.app/Info.plist", plistlib.dumps(plist))
-            archive.writestr("Payload/Test.app/Assets.car", b"")
-            archive.writestr("Payload/Test.app/fa.lproj/Localizable.strings", b"test")
+            archive.writestr("Payload/Test.app/Test", executable)
+            archive.writestr("Payload/Test.app/Assets.car", b"fixture")
             for ext in verification.EXTENSIONS:
-                archive.writestr(f"Payload/Test.app/PlugIns/{ext}.appex/Info.plist",
-                                 plistlib.dumps({"CFBundleIdentifier": "example.test." + ext}))
+                root = f"Payload/Test.app/PlugIns/{ext}.appex/"
+                archive.writestr(root + "Info.plist", plistlib.dumps({**device, "CFBundleIdentifier": "example.test." + ext}))
+                archive.writestr(root + "Test", executable)
         (self.root / "build.log").write_text("test")
         (self.root / "patch-report.json").write_text(json.dumps([
-            {"id": name, "status": "applied", "files": {"file": "hash"}} for name in info["patches"]]))
+            {"id": s["id"], "status": "applied", "files": {"file": "a" * 64},
+             "script_sha256": config.digest(manifest.LAYERS / "233" / s["script"])}
+            for s in manifest.device_plan(self.data)]))
         verification.checksums(self.root, info)
         with patch("cli.verification.signature") as signature:
             verification.verify(self.root, self.data, "run", app)
             signature.assert_called_once()
+            with self.assertRaisesRegex(Error, "Persian"):
+                verification.inspect_ipa(ipa, {**info, "patches": info["patches"] + ["localization"]}, app)
+            for changes in ({"patches": None}, {"patches": info["patches"][:2]},
+                            {"patches": info["patches"] + ["rtl"]}, {"patches": info["patches"] + ["logo"]},
+                            {"patches": info["patches"][::-1]}, {"mode": "release"}, {"build_number": True},
+                            {"signature_verified": "true"}, {"input_hashes": {}}):
+                verification.checksums(self.root, {**info, **changes})
+                with self.assertRaises(Error):
+                    verification.verify(self.root, self.data, "run", app)
+            report = self.root / "patch-report.json"
+            original = report.read_text()
+            for invalid in ("invalid", {"file": "hash"}):
+                entries = json.loads(original)
+                entries[0]["files"] = invalid
+                report.write_text(json.dumps(entries))
+                verification.checksums(self.root, info)
+                with self.assertRaisesRegex(Error, "patch report"):
+                    verification.verify(self.root, self.data, "run", app)
+            report.write_text(original)
+            verification.checksums(self.root, info)
             with self.assertRaisesRegex(Error, "identity"):
                 verification.verify(self.root, self.data, "run", {**app, "bundle_id": "other.example"})
             with self.assertRaisesRegex(Error, "metadata"):

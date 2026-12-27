@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LAYERS = ROOT / "patchs"
 REPOSITORY = "https://github.com/TelegramMessenger/Telegram-iOS.git"
 SERIALIZATION = "submodules/TelegramCore/Sources/State/Serialization.swift"
-STATUSES = ("reference", "unverified", "build-verified", "runtime-verified")
+STATUSES = ("unverified", "build-verified", "runtime-verified")
 
 
 class Error(Exception):
@@ -55,7 +55,7 @@ def load(layer):
     directory = safe_path(LAYERS, str(layer))
     data = read_json(safe_path(directory, "cli.json"))
     fields(data, ("schema_version", "layer", "status", "upstream", "versions",
-                  "blobs", "modes", "steps"), "manifest")
+                  "blobs", "modes", "device_required", "steps"), "manifest")
     require(type(data["schema_version"]) is int and data["schema_version"] == 1
             and type(data["layer"]) is int and data["layer"] == int(layer), "Layer/schema mismatch")
     require(data["status"] in STATUSES, "Invalid support status")
@@ -78,9 +78,6 @@ def load(layer):
         require(matches(digest, r"[a-f0-9]{40}"), f"Invalid blob pin: {path}")
     steps = data["steps"]
     require(isinstance(steps, list) and isinstance(data["modes"], list), "Invalid steps or modes")
-    if data["status"] == "reference":
-        require(not steps and not data["modes"], "Reference layers must have no build plan")
-        return data
     require(data["modes"] in (["development"], ["development", "release"]), "Invalid build modes")
     seen = set()
     for step in steps:
@@ -102,7 +99,11 @@ def load(layer):
         seen.add(name)
     require({"server", "identity"} <= {s["id"] for s in steps if s["required"]},
             "Server and identity are mandatory")
-    select(data)
+    required = data["device_required"]
+    require(isinstance(required, list) and all(isinstance(x, str) for x in required)
+            and len(required) == len(set(required)) and set(required) <= seen
+            and {"server", "identity", "name", "logo"} <= set(required), "Invalid device requirements")
+    device_plan(data)
     return data
 
 
@@ -112,7 +113,8 @@ def discover():
 
 
 def select(data, selection=None, mode="development"):
-    require(mode in data["modes"], f"Layer {data['layer']} does not support {mode}")
+    require(mode in data["modes"], "Unsupported build mode")
+    require(selection is None or isinstance(selection, str), "Invalid selection")
     steps = data["steps"]
     ids = {s["id"] for s in steps}
     selected = selection.split(",") if selection is not None else [s["id"] for s in steps if s["default"]]
@@ -126,3 +128,24 @@ def select(data, selection=None, mode="development"):
         require(set(selected) == ids and data["status"] == "runtime-verified",
                 "Release requires all patches and a runtime-verified layer")
     return [s for s in steps if s["id"] in selected]
+
+
+def device_plan(data, selection=None, mode="development"):
+    """CLI strings may be reordered. Recorded IDs must already be in execution order."""
+    recorded = isinstance(selection, list)
+    if recorded:
+        require(all(matches(item, r"[a-z][a-z0-9_]*") for item in selection), "Invalid patch IDs")
+        requested = ",".join(selection)
+    else:
+        requested = selection
+    steps = select(data, requested, mode)
+    ids = [step["id"] for step in steps]
+    require(not recorded or ids == selection, "Unexpected patch order")
+    missing = [name for name in data["device_required"] if name not in ids]
+    require(not missing, "Missing device patches: " + ", ".join(missing))
+    return steps
+
+
+def check_device_steps(data, steps, mode):
+    require(steps == device_plan(data, [step["id"] for step in steps], mode),
+            "Device steps differ from manifest")

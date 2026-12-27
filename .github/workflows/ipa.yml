@@ -100,7 +100,13 @@ jobs:
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: cat-${{ inputs.layer }}-${{ github.run_id }}
-          path: build/${{ inputs.layer }}/${{ github.run_id }}/
+          path: |
+            build/${{ inputs.layer }}/${{ github.run_id }}/Cat.ipa
+            build/${{ inputs.layer }}/${{ github.run_id }}/Cat.DSYMs.zip
+            build/${{ inputs.layer }}/${{ github.run_id }}/build-info.json
+            build/${{ inputs.layer }}/${{ github.run_id }}/build.log
+            build/${{ inputs.layer }}/${{ github.run_id }}/patch-report.json
+            build/${{ inputs.layer }}/${{ github.run_id }}/checksums.sha256
           if-no-files-found: error
           retention-days: 7
       - name: Store redacted failure evidence

@@ -17,7 +17,7 @@ Use a reviewed build, fresh Cat storage and authorized staging accounts only. Re
 
 ## Language and layout
 
-Use an English OS and a fresh installation with networking disabled. Confirm Persian welcome, authentication and accessibility strings. Enable staging access, switch languages explicitly and relaunch. Test a server language update against the bundled Cat terms. Check missing translations and numeric plural forms.
+For the minimal development build, check the upstream language defaults. Run Persian tests only with localization selected and layout tests with RTL selected. Use an English OS and a fresh installation with networking disabled. Confirm Persian welcome, authentication and accessibility strings. Enable staging access, switch languages explicitly and relaunch. Test a server language update against the bundled Cat terms. Check missing translations and numeric plural forms.
 
 Record visual evidence for welcome, onboarding, login, chat list, chat, composer, navigation, settings, menus and dialogs. Include mixed Persian and English, URLs, numbers, phone numbers and usernames. Check selection, cursor movement, media, icons, gestures, layout and dynamic text size. Review static frames and animations. Track defects by screen.
 

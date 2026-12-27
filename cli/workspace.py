@@ -2,7 +2,9 @@ import fcntl
 import os
 import platform
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,8 +21,10 @@ def command(args, cwd=ROOT):
                             env={**child_env(), "GIT_TERMINAL_PROMPT": "0"})
     if result.returncode:
         reason = "DNS resolution failed" if "Could not resolve host" in result.stderr else "check access and inputs"
-        operation = args[5] if args[0] == "git" and args[1] == "-c" else args[1]
-        raise Error(f"{args[0]} {operation} failed ({result.returncode}): {reason}")
+        operation = args[5] if args[0] == "git" and args[1] == "-c" else args[1].split("=", 1)[0]
+        error = Error(f"{Path(args[0]).name} {operation} failed ({result.returncode}): {reason}")
+        error.returncode = result.returncode
+        raise error
     return result.stdout.strip()
 
 
@@ -78,6 +82,30 @@ def canonical_submodule():
     return path
 
 
+def reuse_submodules(source, reference):
+    """Seed independent object stores only for matching, initialized public dependencies."""
+    if not (source / ".gitmodules").is_file():
+        return
+    git(source, "submodule", "init")
+    for entry in git(source, "config", "--file", ".gitmodules", "--list").splitlines():
+        key, _, relative = entry.partition("=")
+        if not key.startswith("submodule.") or not key.endswith(".path"):
+            continue
+        local = safe_path(reference, relative)
+        if not (local / ".git").exists():
+            continue
+        url = git(source, "config", "--get", key.removesuffix(".path") + ".url")
+        if git(local, "remote", "get-url", "origin") != url:
+            continue
+        pin = git(source, "rev-parse", "HEAD:" + relative)
+        if git(local, "rev-parse", "HEAD") != pin:
+            continue
+        target = safe_path(source, relative)
+        command(["git", "clone", "--local", "--no-hardlinks", "--no-checkout", str(local), str(target)])
+        git(target, "remote", "set-url", "origin", url)
+        git(target, "checkout", "--detach", pin)
+
+
 def checkout(data, source, submodules=True):
     ref = data["upstream"]
     require(not source.exists(), "Source directory already exists")
@@ -100,6 +128,8 @@ def checkout(data, source, submodules=True):
     git(source, "checkout", "--detach", ref["commit"])
     check_source(source, data)
     if submodules:
+        if reference == ROOT / "Telegram-iOS":
+            reuse_submodules(source, reference)
         git(source, "submodule", "update", "--init", "--recursive", "--jobs", "2")
         modules = git(source, "submodule", "status", "--recursive")
         require(not re.search(r"^[-+U]", modules, re.M), "Uninitialized or mismatched submodule")
@@ -110,19 +140,57 @@ def new_workspace(data):
     return Path(tempfile.mkdtemp(prefix=f"layer-{data['layer']}-", dir=WORK))
 
 
+def mac_tools(actual, issues):
+    for tool in ("git", "xcode-select", "xcodebuild", "xcrun", "security", "codesign", "ditto",
+                 "sips", "openssl", "curl", "plutil"):
+        if not shutil.which(tool):
+            issues.append(f"Missing tool: {tool}")
+    actual["installed_xcode"] = []
+    for app in sorted(Path("/Applications").glob("Xcode*.app")):
+        try:
+            version = command(["plutil", "-extract", "CFBundleShortVersionString", "raw",
+                               str(app / "Contents/Info.plist")])
+            if re.fullmatch(r"[0-9.]+", version):
+                actual["installed_xcode"].append(version)
+        except (Error, OSError):
+            issues.append("Cannot inspect an installed Xcode")
+    actual["developer_dir"] = "DEVELOPER_DIR" if os.environ.get("DEVELOPER_DIR") else "xcode-select"
+    try:
+        active = Path(command(["xcode-select", "-p"]))
+        actual["active_xcode"] = "custom"
+        if active.parent.parent.parent == Path("/Applications") and re.fullmatch(
+                r"Xcode[-0-9.]*\.app", active.parent.parent.name):
+            actual["active_xcode"] = active.parent.parent.name
+        actual["xcode"] = command(["xcodebuild", "-version"]).splitlines()[0].removeprefix("Xcode ")
+        actual["ios_sdks"] = re.findall(r"-sdk (iphoneos[0-9.]+)", command(["xcodebuild", "-showsdks"]))
+        if not actual["ios_sdks"]:
+            issues.append("Missing iOS device SDK")
+    except (Error, OSError, IndexError):
+        issues.append("Check xcode-select and Xcode setup or set DEVELOPER_DIR")
+    try:
+        actual["memory_gib"] = round(int(command(["sysctl", "-n", "hw.memsize"])) / 2**30, 1)
+    except (Error, OSError, ValueError):
+        actual["memory_gib"] = None
+
+
 def toolchain(data, download=False):
     versions = data["versions"]
     bazel, sha = versions["bazel"].split(":")
     name = f"bazel-{bazel}-darwin-arm64"
     path = safe_path(WORK, name)
     issues = []
-    actual = {"xcode": None, "bazel": None, "macos": platform.mac_ver()[0]}
+    actual = {"xcode": None, "bazel": None, "macos": platform.mac_ver()[0],
+              "architecture": platform.machine(), "python": platform.python_version(),
+              "free_gib": round(shutil.disk_usage(ROOT).free / 2**30, 1),
+              "bazel_on_path": bool(shutil.which("bazel"))}
+    if sys.version_info < (3, 9):
+        issues.append("Python 3.9 or newer required")
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         issues.append("Apple Silicon macOS required")
     else:
-        actual["xcode"] = command(["xcodebuild", "-version"]).splitlines()[0].removeprefix("Xcode ")
+        mac_tools(actual, issues)
         if actual["xcode"] != versions["xcode"]:
-            issues.append(f"Xcode {versions['xcode']} required, found {actual['xcode']}")
+            issues.append(f"Xcode {versions['xcode']} required. Select it with DEVELOPER_DIR")
         if actual["macos"].split(".")[0] != versions["macos"]:
             issues.append(f"macOS {versions['macos']} required")
     if not path.exists() and download and not issues:
@@ -137,6 +205,8 @@ def toolchain(data, download=False):
         issues.append(f"Missing pinned {name}")
     elif digest(path) != sha:
         issues.append("Bazel SHA-256 mismatch")
+    elif not os.access(path, os.X_OK):
+        issues.append("Pinned Bazel is not executable")
     else:
         actual["bazel"] = command([str(path), "--version"]).removeprefix("bazel ")
         if actual["bazel"] != bazel:
