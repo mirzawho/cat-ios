@@ -22,6 +22,117 @@ def check_blobs(source, data):
     manifest.require(manifest.read_json(source / "versions.json") == data["versions"], "Version drift")
 
 
+def check_backend(edits, mode):
+    """Source assertions on the actual staged edits. No sockets or RPCs."""
+    core = "submodules/TelegramCore/Sources/"
+    mt = "submodules/MtProtoKit/Sources/"
+    network = edits.read(core + "Network/Network.swift")
+    manifest.require(all(s in network for s in (
+        "let seeds = [false, true].map { media in", 'ip: "192.0.2.1", port: 30001, preferForMedia: media',
+        "for logicalId in 1...5", "setSeedAddressSetForDatacenterWithId(logicalId, seedAddressSet: addresses)",
+        "useTempAuthKeys: Bool = true", "MtProtoKitEngine(context: context)", "engineFactory: nil"))
+        and not any(s in network for s in ("MTBackupAddressSignals.fetchBackupIps", "getCdnConfig()",
+                                          "setExternalRecaptchaRequestVerification", "cloudDataContext.get(",
+                                          "NetworkRegisterLoggingFunction()", "initialActiveServer")),
+        "Unexpected network setup")
+    account = edits.read(core + "Account/Account.swift")
+    manifest.require("let initialDatacenterId: Int = 2" in account and
+                     "let datacenterIds = [network.datacenterId]" in account and
+                     "managedNetworkTelemetryReports(" not in account and "help.saveAppLog(" not in account,
+                     "Unexpected account routing or logging")
+    tcp = edits.read(mt + "MTTcpConnection.m")
+    guard = '''_catRouteAllowed = datacenterId >= 1 && datacenterId <= 5 && [scheme.address.ip isEqualToString:@"192.0.2.1"]
+            && scheme.address.port == 30001 && scheme.address.secret == nil && !scheme.address.cdn
+            && !scheme.address.preferForProxy && context.apiEnvironment.socksProxySettings == nil
+            && context.apiEnvironment.datacenterAddressOverrides[@(datacenterId)] == nil;'''
+    manifest.require(guard in tcp and tcp.index("if (!_catRouteAllowed)") < tcp.index("injected = _makeTcpConnectionInterface")
+                     and "[self closeAndNotifyWithError:true];\n                return;" in
+                     tcp.split("if (!_catRouteAllowed)")[1].split("injected = _makeTcpConnectionInterface")[0],
+                     "Missing pre-socket route guard")
+    context = edits.read(mt + "MTContext.m")
+    resolver = context.split("- (MTDatacenterAddressSet *)addressSetForDatacenterWithId:")[1].split(
+        "- (MTTransportScheme * _Nullable)choose")[0]
+    manifest.require("result = _datacenterSeedAddressSetById[@(datacenterId)]" in resolver and
+                     "_datacenterAddressSetById" not in resolver and
+                     "overrideAddress = _apiEnvironment.datacenterAddressOverrides" not in context and
+                     "if (_cdn || _datacenterId < 1 || _datacenterId > 5)" in edits.read(mt + "MTProto.m") and
+                     "return @[@80, @5222]" not in edits.read(mt + "MTDiscoverConnectionSignals.m"),
+                     "Cached, overridden, CDN or alternate routes remain")
+    settings = edits.read(core + "State/ManagedConfigurationUpdates.swift")
+    serialization = edits.read(manifest.SERIALIZATION)
+    manifest.require("updateAddressSetForDatacenter" not in settings and "dcOptionData" not in serialization
+                     and "LinksConfiguration(autologinToken: nil)" in settings
+                     and "(1...5).contains(webfileDcId)" in settings, "Untrusted server configuration")
+    auth = edits.read(mt + "MTDatacenterAuthMessageService.m")
+    manifest.require('initWithPublicKey:@"TEST"' in auth and
+                     "selectPublicKey(_encryptionProvider, resPqMessage.serverPublicKeyFingerprints, _publicKeys)" in auth
+                     and "if ([nFingerprint unsignedLongLongValue] == [keyFingerprints[i] unsignedLongLongValue])" in auth,
+                     "Unexpected RSA selection")
+    login = edits.read(core + "Authorization.swift")
+    manifest.require("NSUbiquitousKeyValueStore" not in login and "T_SLTokens" not in login and
+                     all(s in login for s in ("transaction.getStoredLoginTokens()", "transaction.setStoredLoginTokens(tokens)",
+                                               "(1...5).contains(updatedMasterDatacenterId)", "auth.signIn(",
+                                               "auth.signUp(", "account.getPassword()")) and
+                     "auth.checkPassword(" in account, "Login or local token handling changed")
+    delegate = edits.read("submodules/TelegramUI/Sources/AppDelegate.swift")
+    request = edits.read(mt + "MTRequestMessageService.m")
+    manifest.require("RECAPTCHA_CHECK_" not in request and
+                     not any(s in delegate for s in ("Recaptcha.fetchClient(", "ReflectorBenchmark(",
+                                                      "self.maybeCheckForUpdates()", "self.addBackgroundUploadTask(",
+                                                      "setupCrashReportPrompt(", "CrashReportCollector.shared.start()",
+                                                      "test_loginAndDeleteAccount(", "parseProxyUrl(")) and
+                     "MTHttpRequestOperation" not in edits.read(core + "Network/FetchHttpResource.swift") and
+                     "autologin_token" not in edits.read("submodules/UrlHandling/Sources/UrlHandling.swift") and
+                     "authorizationController.performRequests()" not in
+                     edits.read("submodules/AuthorizationUI/Sources/AuthorizationSequenceController.swift"),
+                     "External authentication or direct network path remains")
+    log = edits.read(core + "Utils/Log.swift")
+    resolved = edits.read("submodules/TelegramUI/Sources/OpenResolvedUrl.swift")
+    manifest.require("logToConsole: Bool { get { false }" in log and "logToFile: Bool { get { false }" in log
+                     and "guard self.logToFile else { return }" in log
+                     and "requestMessageActionUrlAuth?(" not in resolved
+                     and "case .oauth:\n            return" in resolved, "Unexpected logging or external URL authorization")
+    if mode == "unsigned":
+        manifest.require("authTokens.isEmpty ? 0 : (1 << 6)" in login and
+                         "logoutTokens: logoutTokens, token: nil, appSandbox: nil" in login and
+                         "auth.requestFirebaseSms(" not in login and "allowMissedCall" not in login and
+                         "APNS_VERIFY_CHECK_" not in request and "setExternalRequestVerification(" not in network and
+                         "auth.importLoginToken(" not in edits.read(core + "TelegramEngine/Auth/AuthTransfer.swift") and
+                         "self.loadAndPresentPasskey(" not in
+                         edits.read("submodules/AuthorizationUI/Sources/AuthorizationSequencePhoneEntryController.swift"),
+                         "Unsigned login advertises unsupported capabilities")
+    else:
+        manifest.require("APNS_VERIFY_CHECK_" in request and "setExternalRequestVerification(" in network,
+                         "Signed APNs path changed")
+
+
+def check_protocol(source):
+    # Pin the complete wire declarations, including the fields that differ on Android.
+    schema = (source / "submodules/TelegramApi/swift_scheme.tl").read_text().splitlines()
+    for declaration in (
+        "auth.signUp#aac7b717 flags:# no_joined_notifications:flags.0?true phone_number:string phone_code_hash:string first_name:string last_name:string = auth.Authorization;",
+        "updates.getDifference#19c2f763 flags:# pts:int pts_limit:flags.1?int pts_total_limit:flags.0?int date:int qts:int qts_limit:flags.2?int = updates.Difference;",
+        "auth.sendCode#a677244f phone_number:string api_id:int api_hash:string settings:CodeSettings = auth.SentCode;",
+        "auth.signIn#8d52a951 flags:# phone_number:string phone_code_hash:string phone_code:flags.0?string email_verification:flags.1?EmailVerification = auth.Authorization;",
+        "auth.checkPassword#d18b4d16 password:InputCheckPasswordSRP = auth.Authorization;",
+        "auth.sentCode#5e002502 flags:# type:auth.SentCodeType phone_code_hash:string next_type:flags.1?auth.CodeType timeout:flags.2?int = auth.SentCode;",
+    ):
+        manifest.require(declaration in schema, "Wire declaration changed for " + declaration.split("#")[0])
+    policy = (source / "submodules/TelegramCore/Sources/State/Sync/DifferencePolicy.swift").read_text()
+    manifest.require("ptsTotalLimit != nil ? (1 << 0) : 0" in policy and
+                     "ptsLimit: nil, ptsTotalLimit: ptsTotalLimit" in policy and "qtsLimit: nil" in policy,
+                     "Difference request fields changed")
+    mt = source / "submodules/MtProtoKit/Sources"
+    for path, ids in (
+        ("MTDatacenterAuthMessageService.m", ("be7e8ef1", "d712e4be", "f5045f1f", "a9f55f95", "56fddf88")),
+        ("MTInternalMessageParser.m", ("05162463", "d0e8075c", "3bcbf734")),
+        ("MTBindKeyMessageService.m", ("cdd42a05",)),
+        ("MTRequestMessageService.m", ("da9b0d0d", "c1cd5ea9")),
+    ):
+        wire = (mt / path).read_text()
+        manifest.require(all("0x" + value in wire for value in ids), f"{path}: transport constructor changed")
+
+
 def check_edits(source, data, steps, mode="development"):
     env = {"CAT_SERVER_HOST": "192.0.2.1", "CAT_SERVER_PORT": "30001",
            "CAT_SERVER_DC_ID": "2", "CAT_APP_URL_SCHEME": "cat-test"}
@@ -53,14 +164,7 @@ def check_edits(source, data, steps, mode="development"):
                                      "ChatTextInputPanelNode.swift") else "localization"
         manifest.require(any(path.endswith(name) for path in edits.files) == (expected in ids),
                          f"Unexpected edit to {name}")
-    network = edits.read("submodules/TelegramCore/Sources/Network/Network.swift")
-    manifest.require('ip: "192.0.2.1", port: 30001' in network and "MtProtoKitEngine(context: context)" in network
-                     and "MTBackupAddressSignals.fetchBackupIps" not in network, "Unexpected network setup")
-    auth = edits.read("submodules/MtProtoKit/Sources/MTDatacenterAuthMessageService.m")
-    manifest.require('initWithPublicKey:@"TEST"' in auth and "serverPublicKeyFingerprints" in auth,
-                     "Unexpected RSA selection")
-    manifest.require("_catRouteAllowed" in edits.read("submodules/MtProtoKit/Sources/MTTcpConnection.m"),
-                     "Missing route guard")
+    check_backend(edits, mode)
     manifest.require('"image-name": "Cat.png"' in edits.read("Telegram/Telegram-iOS/Telegram.icon/icon.json"),
                      "Unexpected Icon Composer artwork")
     manifest.require("return 233" in edits.read(manifest.SERIALIZATION), "Unexpected layer declaration")
@@ -88,7 +192,8 @@ def check_edits(source, data, steps, mode="development"):
     else:
         manifest.require("build-system/Make/Make.py" not in edits.files and
                          "submodules/PasscodeCore/Sources/Passcode.swift" not in edits.files and
-                         "submodules/TelegramUI/Sources/AppDelegate.swift" not in edits.files,
+                         "registerForRemoteNotifications()" in edits.read("submodules/TelegramUI/Sources/AppDelegate.swift")
+                         and "forSecurityApplicationGroupIdentifier:" in edits.read("submodules/TelegramUI/Sources/AppDelegate.swift"),
                          "Signed plan contains unsigned-only edits")
     print(f"Layer {data['layer']}: {len(data['blobs'])} pins, {mode} checked {','.join(ids)}")
     return edits
@@ -96,6 +201,7 @@ def check_edits(source, data, steps, mode="development"):
 
 def check_plans(source, data):
     check_blobs(source, data)
+    check_protocol(source)
     check_edits(source, data, manifest.device_plan(data))
     full = ",".join(step["id"] for step in data["steps"])
     check_edits(source, data, manifest.device_plan(data, full))

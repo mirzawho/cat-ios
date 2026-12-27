@@ -8,7 +8,7 @@ The ordered steps, input fields, defaults and dependencies live in cli.json. The
 
 | Step | Scope and precondition | Expected result |
 |---|---|---|
-| server | Account.swift, Network.swift, ManagedConfigurationUpdates.swift, Serialization.swift, MTContext.m, MTDiscoverConnectionSignals.m, MTTcpConnection.m, MTDatacenterAuthMessageService.m and AuthorizationSequenceController.swift. Require one approved IPv4 endpoint and a matching RSA digest. | One seed and initial DC, direct MtProtoKit, pinned keys, restricted TCP routes, no external login mail or update links. |
+| server | Require an approved IPv4 endpoint, initial DC in 1–5 and a matching RSA digest. See [offline contract review](../../docs/compatibility-233.md) for the affected paths. | One physical endpoint, five logical DCs, direct MtProtoKit, pinned keys, bounded routes and private login. |
 | identity | Telegram/BUILD URL fragment and extension targets, upstream configuration variables. Require owner identity and API credentials. | Cat scheme only. Signed builds use group.<bundle_id> for the app and six extensions. Unsigned uses app-private storage and Keychain, without extensions or push registration. |
 | name | Telegram/BUILD and localized InfoPlist.strings. Require expected bundle name counts. | Cat display and bundle names, including Arabic and Korean overrides. |
 | logo | Telegram.icon/icon.json with Plane and Oval layers, opaque PNG, alternate icon target. | One Cat.png layer and no registered alternate icons. Validate with actool and a device before approval. |
@@ -23,7 +23,7 @@ The unsigned identity variant applies only to the isolated checkout. It updates 
 
 ## Network boundary
 
-Allow one configured Cat IPv4 address, TCP port and DC. The production and testing seed lists are replaced. The iOS Rust factory declines nonempty address overrides. The shared initializer explicitly selects MtProtoKit, including supplementary networks. Account prefetch uses only the configured DC. MTContext resolves seeds instead of stored address sets. Both help.getConfig paths filter routes. Discovery no longer probes 80 or 5222. The TCP guard rejects other DCs, addresses, ports, proxy settings, secrets and CDN routes before creating a socket. Backup discovery, proxy changes and network telemetry are disabled in this initializer. Direct support mail, Fragment and outdated-app links in authorization are blocked.
+Use one configured Cat IPv4 address and TCP port. The shared initializer selects MtProtoKit and seeds regular and media routes for logical DCs 1–5. New accounts start on the configured DC. Prefetch follows the current master after migration. MTContext uses seeds exclusively. Neither help.getConfig path can replace them. The TCP guard rejects other DCs, addresses, ports, proxy settings, secrets and CDN routes before creating a socket. Backup discovery, alternate probes, proxy changes and network telemetry are disabled. Direct support mail, Fragment and outdated-app links in authorization are blocked.
 
 Upstream fingerprint matching, DH validation, persistent and temporary auth keys stay in place. Cat must support the corresponding handshake, key binding, requested media DC and reconnection semantics. The backend may return unsupported migrations or webfile DCs. No alternate route is approved. Do not import Telegram accounts. Use fresh Cat bundle and storage identifiers.
 
