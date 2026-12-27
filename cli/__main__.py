@@ -21,9 +21,11 @@ def parser():
     for name in ("doctor", "source", "plan", "prepare", "build", "verify", "download", "translations"):
         sub = commands.add_parser(name, allow_abbrev=False)
         sub.add_argument("--layer", required=True)
+        if name in ("doctor", "plan", "prepare", "build", "verify", "download", "translations"):
+            sub.add_argument("--env-file", type=Path,
+                             help="Private dotenv (chmod 600), ignored by Git or outside the repo. Process variables win.")
         if name in ("doctor", "plan", "prepare", "build"):
             sub.add_argument("--patches", help="exact comma-separated IDs in any order")
-            sub.add_argument("--config", type=Path, default=config.CONFIG / "config.json")
         if name in ("build", "plan"):
             sub.add_argument("--mode", choices=["development", "release"], default="development")
         if name == "build":
@@ -35,7 +37,7 @@ def parser():
             sub.add_argument("--run-id", required=True)
         if name == "translations":
             sub.add_argument("--source", required=True, type=Path)
-            sub.add_argument("--catalog", type=Path, default=config.CONFIG / "fa.strings")
+            sub.add_argument("--catalog", type=Path, help="Override CAT_LOCALIZATION_STRINGS_FILE")
             sub.add_argument("--previous", type=Path)
     return root
 
@@ -51,11 +53,12 @@ def list_layers():
     return layers
 
 
-def plan(data, steps, path):
-    product, _, missing = config.inputs(path, steps, strict=False)
+def plan(data, steps, path=None):
+    with config.inputs(steps, path, strict=False) as (product, _, missing):
+        summary = config.public(product)
     show({"layer": data["layer"], "status": data["status"], "upstream": data["upstream"],
           "versions": data["versions"], "patches": [s["id"] for s in steps],
-          "configuration": config.public(product), "missing": missing})
+          "configuration": summary, "missing": missing})
     return missing
 
 
@@ -78,7 +81,7 @@ def interactive():
             ids.append(step["id"])
     selection = ",".join(ids)
     steps = manifest.select(data, selection)
-    plan(data, steps, config.CONFIG / "config.json")
+    plan(data, steps)
     operation = input("Operation [doctor/prepare/build/verify/download]: ").strip()
     require(operation in ("doctor", "prepare", "build", "verify", "download"), "Unknown operation")
     args = [operation, "--layer", layer]
@@ -102,12 +105,11 @@ def run(args):
         return
     if action == "validate":
         workspace.canonical_submodule()
-        example = config.read(config.EXAMPLE)
+        config.validate_example()
         for data in list_layers():
             for step in data["steps"]:
                 for item in step["inputs"]:
-                    group, key = item.split(".")
-                    require(key in example[group], f"Unknown input {item}")
+                    require(item in config.VARIABLES, f"Unknown input {item}")
                 compile((manifest.LAYERS / str(data["layer"]) / step["script"]).read_bytes(),
                         step["script"], "exec")
         return
@@ -122,7 +124,10 @@ def run(args):
         english = args.source / strings.ENGLISH
         require(workspace.git(args.source, "hash-object", "--no-filters", str(english.resolve())) ==
                 data["blobs"][strings.ENGLISH], "Wrong English catalog")
-        require(args.catalog.is_file(), f"Missing catalog: {args.catalog.name}")
+        if args.catalog is None:
+            with config.inputs([{"inputs": ["localization.strings_file"]}], args.env_file) as (_, assets, _):
+                args.catalog = assets["strings_file"]
+        require(args.catalog.is_file(), "Missing translation catalog")
         previous = strings.parse(args.previous, upstream=True) if args.previous else None
         report = strings.compare(strings.parse(english, upstream=True), strings.parse(args.catalog), previous)
         show(report)
@@ -131,9 +136,9 @@ def run(args):
     if action in ("download", "verify"):
         folder = safe_path(ROOT, f"build/{args.layer}/{args.run_id}")
         if action == "download":
-            print(github.download(data, github.repo(), args.run_id))
+            print(github.download(data, github.repo(), args.run_id, env_file=args.env_file))
         else:
-            verification.verify(folder, data, args.run_id)
+            verification.verify(folder, data, args.run_id, config.identity(args.env_file))
             print(f"Verified package and signature: {folder}")
         return
     if action == "doctor" and data["status"] == "reference":
@@ -141,7 +146,7 @@ def run(args):
         return
     mode = getattr(args, "mode", "development")
     steps = manifest.select(data, args.patches, mode)
-    path = args.config.resolve()
+    path = args.env_file
     if action == "plan":
         plan(data, steps, path)
     elif action == "doctor":
@@ -149,11 +154,12 @@ def run(args):
         _, actual, issues = workspace.toolchain(data)
         show({"actual": actual, "toolchain_issues": issues})
         if not missing:
-            builder.preflight(steps, path)
+            with config.inputs(steps, path) as (_, assets, _):
+                builder.preflight(assets)
         require(not missing and not issues, "Missing inputs or incompatible toolchain")
     elif action == "prepare":
-        product, assets = builder.preflight(steps, path)
-        with workspace.locked():
+        with workspace.locked(), config.inputs(steps, path) as (product, assets, _):
+            builder.preflight(assets)
             directory = workspace.new_workspace(data)
             print(f"Workspace: {directory}")
             source = builder.prepare(data, steps, product, assets, directory, directory / "patch-report.json")
@@ -163,12 +169,12 @@ def run(args):
         require(len(steps) == len(data["steps"]), "IPA builds require every patch")
         if args.runner == "github":
             require(not args.signing, "Use protected GitHub environments for remote signing")
-            print(github.dispatch(data, steps, args.build_number, mode, args.github_runner))
+            print(github.dispatch(data, steps, args.build_number, mode, args.github_runner, path))
         else:
-            with workspace.locked(build=True), workspace.locked():
+            with workspace.locked(build=True), workspace.locked(), config.inputs(steps, path) as (product, assets, _):
                 signing = args.signing.resolve() if args.signing else None
                 run_id = os.environ.get("GITHUB_RUN_ID") if os.environ.get("GITHUB_ACTIONS") == "true" else None
-                print(builder.build(data, steps, path, mode, args.build_number, signing, run_id))
+                print(builder.build(data, steps, product, assets, mode, args.build_number, signing, run_id))
 
 
 def main():

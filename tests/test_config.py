@@ -1,0 +1,261 @@
+import base64
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from contextlib import nullcontext
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from cli import builder, ci_signing, config, manifest, workspace
+from cli.manifest import Error
+
+
+def archive(entries):
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as output:
+        for name, value in entries.items():
+            output.writestr(name, value)
+    return stream.getvalue()
+
+
+class Configuration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A disposable key generated in memory. Only the public half is used as a fixture.
+        private = subprocess.check_output(
+            ["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+            stderr=subprocess.DEVNULL, env=config.child_env())
+        cls.pem = subprocess.check_output(["openssl", "pkey", "-pubout"], input=private,
+                                          env=config.child_env())
+        der = subprocess.check_output(["openssl", "pkey", "-pubin", "-outform", "DER"],
+                                      input=cls.pem, env=config.child_env())
+        cls.env = {
+            "CAT_SERVER_HOST": "192.0.2.44", "CAT_SERVER_PORT": "30001", "CAT_SERVER_DC_ID": "2",
+            "CAT_SERVER_RSA_SHA256": hashlib.sha256(der).hexdigest(),
+            "CAT_APP_BUNDLE_ID": "example.private.client", "CAT_APP_TEAM_ID": "TESTTEAM00",
+            "CAT_APP_API_ID": "123456", "CAT_APP_API_HASH": "a1" * 16, "CAT_APP_URL_SCHEME": "test-client",
+        }
+        cls.encoded = base64.b64encode(cls.pem).decode()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.env_file = self.root / ".env"
+        self.env_file.touch(mode=0o600)
+        self.data = manifest.load(233)
+        self.steps = manifest.select(self.data, "server,identity")
+        self.key = self.root / "config/server_rsa_public_key.pem"
+        self.key.parent.mkdir()
+        self.key.write_bytes(self.pem)
+
+    def test_local_and_environment_only(self):
+        workspace.command(["git", "init", "-q"], self.root)
+        (self.root / ".gitignore").write_text(".env\n")
+        self.env_file.write_text("\n".join(f"{k}={v}" for k, v in self.env.items()))
+        with patch.object(config, "ROOT", self.root):
+            with config.inputs(self.steps, environ={}, asset_root=self.root) as (local, files, missing):
+                self.assertFalse(missing)
+                self.assertEqual(files["rsa_public_key_file"], self.key)
+                self.assertEqual(local["server"]["port"], 30001)
+                self.assertEqual(local["app"]["api_id"], 123456)
+            self.env_file.write_text("bad dotenv")
+            with config.inputs(self.steps, environ={**self.env, "GITHUB_ACTIONS": "true"},
+                               asset_root=self.root) as (ci, _, _):
+                self.assertEqual(ci, local)
+
+    def test_precedence_and_empty_override(self):
+        self.env_file.write_text("CAT_SERVER_PORT=12\nCAT_SERVER_HOST=192.0.2.9\n")
+        with config.inputs(self.steps, self.env_file, environ=self.env, asset_root=self.root) as (data, _, _):
+            self.assertEqual(data["server"]["host"], self.env["CAT_SERVER_HOST"])
+            self.assertEqual(data["server"]["port"], 30001)
+        with self.assertRaisesRegex(Error, "CAT_SERVER_PORT"), config.inputs(
+                self.steps, self.env_file, environ={**self.env, "CAT_SERVER_PORT": ""}, asset_root=self.root):
+            pass
+
+    def test_dotenv_is_data(self):
+        self.env_file.write_text('  # comment\nCAT_APP_NAME="A # B = C" # comment\n'
+                                 "CAT_APP_API_HASH='$(touch marker) $CAT_APP_NAME # = '\n"
+                                 r'CAT_SERVER_HOST="first\"second\\third"' + "\n")
+        values = config.dotenv(self.env_file)
+        self.assertEqual(values["CAT_APP_NAME"], "A # B = C")
+        self.assertEqual(values["CAT_APP_API_HASH"], "$(touch marker) $CAT_APP_NAME # = ")
+        self.assertEqual(values["CAT_SERVER_HOST"], 'first"second\\third')
+        for line in ("bad", "CAT_OTHER=secret", "CAT_APP_NAME='secret", "CAT_APP_NAME=x\nCAT_APP_NAME=secret",
+                     'CAT_APP_NAME="secret" unexpected', "CAT_SERVER_HOST=secret\0"):
+            self.env_file.write_text(line)
+            with self.assertRaises(Error) as err:
+                config.dotenv(self.env_file)
+            self.assertNotIn("secret", str(err.exception))
+
+    def test_dotenv_permissions_and_git_visibility(self):
+        self.env_file.write_text("CAT_APP_NAME=PrivateFixture\n")
+        with patch.object(config, "ROOT", self.root):
+            for mode in (0o640, 0o604, 0o666):
+                self.env_file.chmod(mode)
+                with self.assertRaisesRegex(Error, "chmod 600") as err, config.inputs(self.steps, environ={}):
+                    pass
+                self.assertNotIn("PrivateFixture", str(err.exception))
+                self.assertEqual(self.env_file.stat().st_mode & 0o777, mode)
+            self.env_file.chmod(0o600)
+            workspace.command(["git", "init", "-q"], self.root)
+            (self.root / ".gitignore").write_text(".env\nconfig/\n")
+            custom = self.root / "private-input"
+            custom.write_bytes(self.env_file.read_bytes())
+            custom.chmod(0o600)
+            with self.assertRaisesRegex(Error, "untracked and ignored"), config.inputs(self.steps, custom):
+                pass
+            ignored = self.key.parent / "settings"
+            custom.rename(ignored)
+            self.assertEqual(config.dotenv(ignored)["CAT_APP_NAME"], "PrivateFixture")
+            workspace.command(["git", "add", "-f", "--", "config/settings"], self.root)
+            with self.assertRaisesRegex(Error, "untracked and ignored"), config.inputs(self.steps, ignored):
+                pass
+            alias = self.root / "alias.env"
+            alias.symlink_to(self.env_file)
+            with self.assertRaises(Error):
+                config.dotenv(alias)
+
+    def test_example_cannot_act_as_a_private_file(self):
+        self.env_file.write_text("CAT_APP_NAME=PrivateFixture\n")
+        with patch.object(config, "EXAMPLE", self.env_file), self.assertRaisesRegex(Error, "incomplete"), \
+                config.inputs(self.steps, self.env_file):
+            pass
+
+    def test_optional_fields_and_invalid_values(self):
+        env = {**self.env, "CAT_LOCALIZATION_STRINGS_FILE": "../bad", "CAT_APP_LOGO_FILE": "bad"}
+        with config.inputs(self.steps, environ=env, asset_root=self.root) as (_, files, _):
+            self.assertEqual(set(files), {"rsa_public_key_file"})
+        for key in ("CAT_LOCALIZATION_STRINGS_FILE", "CAT_APP_LOGO_FILE"):
+            with self.assertRaisesRegex(Error, key), config.inputs(manifest.select(self.data),
+                                                                  environ={**self.env, key: "../bad"}):
+                pass
+        for key, bad in (("CAT_APP_API_ID", "-1"), ("CAT_SERVER_DC_ID", "0"), ("CAT_SERVER_PORT", "65536"),
+                         ("CAT_APP_API_HASH", "invalid"), ("CAT_APP_TEAM_ID", "bad"), ("CAT_SERVER_HOST", "::1")):
+            with self.assertRaisesRegex(Error, key), config.inputs(self.steps, environ={**self.env, key: bad}):
+                pass
+
+    def test_key_sources_and_cleanup(self):
+        env = {**self.env, config.KEY_B64: self.encoded}
+        with config.inputs(self.steps, environ=env) as (_, files, _):
+            path = files["rsa_public_key_file"]
+            self.assertEqual(path.read_bytes(), self.pem)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+        self.assertFalse(path.exists())
+        with self.assertRaisesRegex(RuntimeError, "failed"), config.inputs(self.steps, environ=env) as (_, files, _):
+            path = files["rsa_public_key_file"]
+            raise RuntimeError("failed")
+        self.assertFalse(path.exists())
+        for bad in ({config.KEY_FILE: "config/test.pem"}, {config.KEY_B64: "invalid!"},
+                    {"CAT_SERVER_RSA_SHA256": "0" * 64},
+                    {config.KEY_B64: base64.b64encode(b"-----BEGIN " + b"PRIVATE KEY-----\n").decode()}):
+            with self.assertRaisesRegex(Error, config.KEY_B64), config.inputs(self.steps, environ={**env, **bad}):
+                pass
+        self.assertEqual(self.key.read_bytes(), self.pem)
+        with self.assertRaisesRegex(Error, "SHA-256 mismatch"), config.inputs(
+                self.steps, environ={**self.env, "CAT_SERVER_RSA_SHA256": "0" * 64}, asset_root=self.root):
+            pass
+
+    def test_keychain_password_is_not_a_process_argument(self):
+        password = "fixture # $ ' \""
+        with patch.dict(os.environ, {"CAT_P12_PASSWORD": password}), \
+                patch("cli.ci_signing.subprocess.run", return_value=Mock(returncode=0, stdout=b"", stderr=b"")) as run:
+            ci_signing.security("import", "fixture.p12", "-P", password)
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/security", "-i"])
+            self.assertNotIn("CAT_P12_PASSWORD", run.call_args.kwargs["env"])
+            run.return_value.stderr = b"import: returned 1"
+            with self.assertRaisesRegex(Error, "Keychain operation failed"):
+                ci_signing.security("import", "fixture.p12", "-P", password)
+
+    def test_security_argument_serialization_and_limits(self):
+        line = ci_signing.security_line(["import", "a b", "a'b", 'a"b', "a\\b", "", " $!#;\t"])
+        self.assertEqual(line, b'"import" "a b" "a\'b" "a\\"b" "a\\\\b" "" " $!#;\t"\n')
+        for args in (["import", "bad\r"], ["import", "bad\n"], ["import", "bad\0"], ["x"] * 33,
+                     ["import", "é" * 2048]):
+            with self.assertRaises(Error):
+                ci_signing.security_line(args)
+
+    def test_cli_redaction(self):
+        env = {**config.child_env(), **self.env, config.KEY_B64: self.encoded, "GITHUB_ACTIONS": "true"}
+        for command in (["validate"], ["plan", "--layer", "233"], ["doctor", "--layer", "233"]):
+            result = subprocess.run([sys.executable, "-m", "cli", *command], capture_output=True,
+                                    text=True, env=env)
+            self.assertEqual(result.returncode, int(command[0] == "doctor"))
+            for value in (self.env["CAT_SERVER_HOST"], self.env["CAT_APP_API_HASH"], self.encoded,
+                          self.env["CAT_APP_BUNDLE_ID"], self.env["CAT_APP_TEAM_ID"],
+                          self.env["CAT_SERVER_RSA_SHA256"]):
+                self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_private_build_cleanup_on_make_failure(self):
+        work = self.root / ".work"
+        work.mkdir()
+        (self.root / "profiles").mkdir()
+        (self.key.parent / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        (self.key.parent / "fa.strings").write_text('"test" = "value";')
+        steps = manifest.select(self.data)
+
+        def make(args, **kwargs):
+            path = Path(args[args.index("--configurationPath") + 1])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(path.read_text())["api_hash"], self.env["CAT_APP_API_HASH"])
+            self.assertNotIn("CAT_APP_API_HASH", kwargs["env"])
+            self.assertNotIn(self.env["CAT_APP_API_HASH"], args)
+            generated = kwargs["cwd"] / "build-input/configuration-repository/variables.bzl"
+            generated.parent.mkdir(parents=True)
+            generated.write_text(self.env["CAT_APP_API_HASH"])
+            return Mock(returncode=1)
+
+        with config.inputs(steps, environ=self.env, asset_root=self.root) as (product, assets, _):
+            with patch.object(builder, "ROOT", self.root), patch.object(workspace, "WORK", work), \
+                    patch("cli.workspace.git", side_effect=["", "head"]), \
+                    patch("cli.workspace.checkout", side_effect=lambda data, source: source.mkdir()), \
+                    patch("cli.workspace.toolchain", return_value=("bazel", {}, [])), \
+                    patch("cli.workspace.verify_layer"), patch("cli.verification.check_profiles"), \
+                    patch("cli.patches.apply", return_value=[]), patch("cli.builder.subprocess.run", side_effect=make), \
+                    patch.dict(os.environ, self.env), self.assertRaisesRegex(Error, "Make.py failed"):
+                builder.build(self.data, steps, product, assets, "development", 1, self.root, "run")
+        self.assertEqual(list(work.iterdir()), [])
+        for file in (self.root / "build/233/run").iterdir():
+            for value in self.env.values():
+                if len(value) >= 8:
+                    self.assertNotIn(value, file.read_text())
+
+    def test_ci_staging_and_cleanup(self):
+        product = archive({"logo.png": b"\x89PNG\r\n\x1a\n", "fa.strings": b'"test" = "value";'})
+        env = {**self.env, config.KEY_B64: self.encoded, "GITHUB_ACTIONS": "true",
+               "CAT_LAYER": "233", "CAT_MODE": "development", "CAT_NUMBER": "1",
+               "CAT_ASSETS_REPO": "example/assets", "CAT_ASSETS_ID": "1", "CAT_ASSETS_SHA256": "test",
+               "CAT_ASSETS_TOKEN": "test", "CAT_P12_B64": "test", "CAT_P12_PASSWORD": "test",
+               "CAT_PROFILES_B64": base64.b64encode(archive({})).decode(), "RUNNER_TEMP": str(self.root)}
+        self.env_file.write_text("invalid dotenv")
+        def fail(data, steps, config_data, assets, *args):
+            self.assertEqual(assets["rsa_public_key_file"].read_bytes(), self.pem)
+            self.assertEqual(config_data["server"]["dc_id"], 2)
+            self.assertFalse((args[2] / "config.json").exists())
+            self.assertFalse((args[2] / ".env").exists())
+            self.staged = list(assets.values())
+            raise RuntimeError("stop before signing")
+        with patch.dict(os.environ, env, clear=True), patch.object(config, "ROOT", self.root), \
+                patch("cli.workspace.locked", side_effect=lambda **kwargs: nullcontext()), \
+                patch("cli.ci_signing.product_assets", return_value=product), \
+                patch("cli.ci_signing.sign_and_build", side_effect=fail), self.assertRaisesRegex(RuntimeError, "stop"):
+            ci_signing.main()
+        self.assertTrue(all(not path.exists() for path in self.staged))
+
+    def test_ignore_contract(self):
+        for name in (".env", ".env.production", "private.env", "config/config.json", "key.pem",
+                     "signing.p12", "certificate.cer", "device.mobileprovision", "build-input/configuration.json",
+                     "build/233/run/build.log", ".work/private/config.json"):
+            self.assertEqual(subprocess.run(["git", "check-ignore", "--no-index", "-q", name]).returncode, 0)
+        self.assertEqual(subprocess.run(["git", "check-ignore", "--no-index", "-q", ".env.example"]).returncode, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

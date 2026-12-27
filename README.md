@@ -38,7 +38,37 @@ python3 -m unittest discover -s tests -v
 
 The interactive menu reads cli.json. Plan is read-only and prints a redacted summary and missing inputs. Doctor also checks tool versions, key and asset inputs. Exit codes are 0 for success, 1 for a failed check, 2 for invalid CLI syntax and 130 for cancellation.
 
-Copy config/config.example.json to config/config.json privately. Fill in the approved server address, DC, port, bundle ID, Apple team, scheme, backend API ID and hash. The example port and DC are starting values. Use the owner-approved values. The App Store ID is optional for registered-device builds. No default credentials are provided. Supply an approved opaque 1024 × 1024 PNG, UTF-8 fa.strings and a 2048-bit RSA public PEM. Supply the lower-case SHA-256 digest of the DER SubjectPublicKeyInfo from an independent trusted channel. Asset paths are relative to the configuration directory. Use --config PATH for another private configuration. Keep inputs and signing resources outside Git.
+## Product configuration
+
+For a new checkout, create the local file only if it does not already exist.
+
+```sh
+if [ ! -e .env ] && [ ! -L .env ]; then
+  cp .env.example .env
+  chmod 600 .env
+fi
+```
+
+Edit the file privately. Dotenv is plaintext. Limit filesystem access and keep it outside shared backups. The CLI parses UTF-8 `KEY=value` lines as data. Single or double quotes preserve spaces and comment characters. Blank lines and comments are allowed. Duplicate or unknown keys and malformed lines fail. Shell commands and variable interpolation are disabled.
+
+Explicit process variables override the root `.env`, including empty values. Use `--env-file PATH` to select a different file. For every private dotenv file, run `chmod 600` and keep it outside the repository or in an ignored location such as `config/`. The CLI rejects group or other permissions, symlinks, tracked files and paths Git could stage. The tracked `.env.example` is accepted only with the exact safe placeholders. GitHub Actions reads the process environment alone by default. Asset paths are relative to the repository root even with a custom dotenv file.
+
+| Selection | Environment variables |
+|---|---|
+| Server | `CAT_SERVER_HOST` (IPv4), `CAT_SERVER_PORT`, `CAT_SERVER_DC_ID`, `CAT_SERVER_RSA_SHA256` and one RSA source |
+| RSA source | `CAT_SERVER_RSA_PUBLIC_KEY_FILE` for a PEM or `CAT_SERVER_RSA_PUBLIC_KEY_B64` for the complete PEM encoded as single-line Base64 |
+| Identity | `CAT_APP_BUNDLE_ID`, `CAT_APP_TEAM_ID`, `CAT_APP_API_ID`, `CAT_APP_API_HASH`, `CAT_APP_URL_SCHEME` |
+| Display name and optional store ID | `CAT_APP_NAME` defaults to Cat. `CAT_APP_APPSTORE_ID` is optional for device builds. |
+| Logo | `CAT_APP_LOGO_FILE` defaults to `config/logo.png` (opaque 1024 × 1024 PNG) |
+| Localization and RTL | `CAT_LOCALIZATION_STRINGS_FILE` defaults to `config/fa.strings` (UTF-8). `CAT_DEFAULT_LANGUAGE` and `CAT_DEFAULT_DIRECTION` default to fa and rtl. |
+
+Use the approved 2048-bit RSA public key and compare its lower-case SHA-256 digest of DER SubjectPublicKeyInfo against an independent trusted source. Leave the Base64 field empty for local PEM use. For Base64, clear the file field in the example. Two nonempty sources fail. If neither is set, the absent file variable defaults to `config/server_rsa_public_key.pem`. Private keys are rejected. The public key stays outside Git for operational privacy. Anyone with the IPA can recover the embedded public key.
+
+Only selected steps need their inputs. For example, `python3 -m cli plan --layer 233 --patches server,identity` needs no logo or Persian catalog. Device builds still require every patch. Verification and download use the expected name, bundle ID, team and scheme from local configuration. Remote builds obtain their product inputs from the protected environment.
+
+### Migration
+
+Keep the original private `config/config.json` and any existing `.env` intact. In a private editor, transfer values from the old server and app fields to the corresponding `CAT_SERVER_*` and `CAT_APP_*` names. Map localization.default_language and localization.default_direction to `CAT_DEFAULT_LANGUAGE` and `CAT_DEFAULT_DIRECTION`, and localization.strings_file to `CAT_LOCALIZATION_STRINGS_FILE`. Leave optional nulls empty. Prefix legacy asset paths with `config/` when they were relative to that directory. Verify the independently approved RSA fingerprint. Run plan and doctor with the new file and confirm the selected inputs privately before retiring any old file with owner approval.
 
 ```sh
 python3 -m cli source --layer 233

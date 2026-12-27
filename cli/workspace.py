@@ -7,7 +7,7 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
-from .config import digest
+from .config import child_env, digest
 from .manifest import Error, REPOSITORY, ROOT, SERIALIZATION, load, read_json, require, safe_path
 
 WORK = ROOT / ".work"
@@ -16,7 +16,7 @@ DEFAULT_LAYER = 233
 
 def command(args, cwd=ROOT):
     result = subprocess.run(args, cwd=cwd, capture_output=True, text=True,
-                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                            env={**child_env(), "GIT_TERMINAL_PROMPT": "0"})
     if result.returncode:
         reason = "DNS resolution failed" if "Could not resolve host" in result.stderr else "check access and inputs"
         operation = args[5] if args[0] == "git" and args[1] == "-c" else args[1]

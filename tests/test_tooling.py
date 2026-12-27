@@ -1,4 +1,5 @@
 import copy
+import io
 import json
 import plistlib
 import subprocess
@@ -19,7 +20,7 @@ class Tooling(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name).resolve()
         self.data = manifest.load(233)
-        self.product = config.read(config.EXAMPLE)
+        self.product = {"app": {}, "server": {}, "localization": {}}
 
     def test_discovery_and_reference(self):
         self.assertIn(230, [d["layer"] for d in manifest.discover()])
@@ -52,32 +53,29 @@ class Tooling(unittest.TestCase):
 
     def test_plan_is_read_only(self):
         result = subprocess.run([sys.executable, "-m", "cli", "plan", "--layer", "233",
-                                 "--config", str(self.root / "missing.json")], capture_output=True, check=True)
-        self.assertIn("config.json", json.loads(result.stdout)["missing"])
+                                 "--env-file", str(config.EXAMPLE)], capture_output=True, check=True,
+                                env=config.child_env())
+        self.assertIn("CAT_SERVER_HOST", json.loads(result.stdout)["missing"])
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_missing_inputs_and_invalid_config(self):
-        path = self.root / "config.json"
         steps = manifest.select(self.data)
-        with self.assertRaisesRegex(Error, "logo.png"):
-            config.inputs(path, steps)
-        for group, key, value in (("app", "bundle_id", "ph.telegra.Telegraph"),
-                                  ("app", "url_scheme", "tg"), ("server", "port", True),
-                                  ("server", "host", "example.com"), ("app", "logo_file", "../logo.png"),
-                                  ("server", "rsa_sha256", "abc"), ("app", "team_id", '"test"')):
-            data = copy.deepcopy(self.product)
-            data[group][key] = value
-            path.write_text(json.dumps(data))
-            with self.assertRaises(Error):
-                config.read(path)
+        with self.assertRaisesRegex(Error, "CAT_APP_LOGO_FILE"), config.inputs(steps, environ={}):
+            pass
+        for name, value in (("CAT_APP_BUNDLE_ID", "ph.telegra.Telegraph"),
+                            ("CAT_APP_URL_SCHEME", "tg"), ("CAT_SERVER_PORT", "true"),
+                            ("CAT_SERVER_HOST", "example.com"), ("CAT_APP_LOGO_FILE", "../logo.png"),
+                            ("CAT_SERVER_RSA_SHA256", "abc"), ("CAT_APP_TEAM_ID", '"test"')):
+            with self.assertRaisesRegex(Error, name), config.inputs(steps, environ={name: value}):
+                pass
 
     def test_redaction(self):
         self.product["app"].update(api_id=1, api_hash="redacted", team_id="hidden")
-        self.assertFalse(set(config.public(self.product)["app"]) & {"api_hash", "api_id", "team_id"})
+        self.assertEqual(config.public(self.product), {"localization": {}})
 
     def test_key_validation_rejects_wrong_input(self):
         with self.assertRaisesRegex(Error, "public PEM"):
-            config.validate_key(Mock(read_bytes=lambda: b"not a public key"), "0" * 64)
+            config.validate_key(Mock(open=lambda mode: io.BytesIO(b"not a public key")), "0" * 64)
 
     def test_unexpected_anchor_and_no_op(self):
         path = self.root / "a"
@@ -169,16 +167,17 @@ class Tooling(unittest.TestCase):
         self.assertNotEqual(strings.arguments("%2$@ %1$d"), strings.arguments("%@ %d"))
 
     def test_make_flags(self):
-        args = builder.build_command("bazel", "config", "signing", "development", 7, "export")
+        args = builder.build_command("bazel", self.root / "config.json", "signing", "development", 7, "export")
+        self.assertIn(str(self.root / "bazel"), args)
         self.assertIn("debug_arm64", args)
         self.assertIn("--outputBuildArtifactsPath", args)
         self.assertFalse(any("override" in value.lower() for value in args))
 
     def test_artifact_verification(self):
-        app = {"name": "Cat", "bundle_id": "example.test", "url_scheme": "cat-test"}
+        app = {"name": "Cat", "bundle_id": "example.test", "url_scheme": "cat-test", "team_id": "TESTTEAM00"}
         info = {"layer": 233, "run_id": "run", "upstream": self.data["upstream"],
                 "source_prepared": True, "patches_applied": True, "compiled": True, "ipa_generated": True,
-                "versions": self.data["versions"], "configuration": {"app": app},
+                "versions": self.data["versions"], "configuration": {},
                 "patches": [s["id"] for s in self.data["steps"]], "status": "verified",
                 "signature_verified": True, "build_number": 7, "mode": "development"}
         plist = {"CFBundleIdentifier": app["bundle_id"], "CFBundleDisplayName": "Cat",
@@ -198,16 +197,18 @@ class Tooling(unittest.TestCase):
             {"id": name, "status": "applied", "files": {"file": "hash"}} for name in info["patches"]]))
         verification.checksums(self.root, info)
         with patch("cli.verification.signature") as signature:
-            verification.verify(self.root, self.data, "run")
+            verification.verify(self.root, self.data, "run", app)
             signature.assert_called_once()
+            with self.assertRaisesRegex(Error, "identity"):
+                verification.verify(self.root, self.data, "run", {**app, "bundle_id": "other.example"})
             with self.assertRaisesRegex(Error, "metadata"):
-                verification.verify(self.root, self.data, "other")
+                verification.verify(self.root, self.data, "other", app)
             ipa.write_bytes(b"corrupted")
             with self.assertRaisesRegex(Error, "Checksum"):
-                verification.verify(self.root, self.data, "run")
+                verification.verify(self.root, self.data, "run", app)
 
     def test_github_dispatch_tracks_exact_run(self):
-        with patch("cli.github.repo", return_value="example/project"), \
+        with patch("cli.config.identity"), patch("cli.github.repo", return_value="example/project"), \
                 patch("cli.workspace.git", side_effect=["abc", ""]), \
                 patch("cli.github.gh", side_effect=['{"private":true,"default_branch":"main"}',
                                                    "abc", '{"workflow_run_id":123}', ""]) as gh, \

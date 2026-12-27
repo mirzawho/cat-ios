@@ -21,9 +21,10 @@ def check_blobs(source, data):
 
 
 def check_edits(source, data):
-    product = config.read(config.EXAMPLE)
-    product["server"]["host"] = "192.0.2.1"
-    product["app"]["url_scheme"] = "cat-test"
+    env = {"CAT_SERVER_HOST": "192.0.2.1", "CAT_SERVER_PORT": "30001",
+           "CAT_SERVER_DC_ID": "2", "CAT_APP_URL_SCHEME": "cat-test"}
+    with config.inputs(manifest.select(data), config.EXAMPLE, strict=False, environ=env) as (product, _, _):
+        pass
     catalog = source / strings.ENGLISH
     english = strings.parse(catalog, upstream=True)
     manifest.require(strings.ONBOARDING <= english.keys(), "Onboarding keys changed")

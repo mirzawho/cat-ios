@@ -72,11 +72,26 @@ jobs:
           CAT_MODE: ${{ inputs.mode }}
           CAT_PATCHES: ${{ inputs.patches }}
           CAT_NUMBER: ${{ inputs.build_number }}
-          CAT_CONFIG_B64: ${{ secrets.CAT_CONFIG_B64 }}
+          CAT_SERVER_HOST: ${{ secrets.CAT_SERVER_HOST }}
+          CAT_SERVER_PORT: ${{ secrets.CAT_SERVER_PORT }}
+          CAT_SERVER_DC_ID: ${{ secrets.CAT_SERVER_DC_ID }}
+          CAT_SERVER_RSA_PUBLIC_KEY_B64: ${{ secrets.CAT_SERVER_RSA_PUBLIC_KEY_B64 }}
+          CAT_SERVER_RSA_SHA256: ${{ secrets.CAT_SERVER_RSA_SHA256 }}
+          CAT_APP_NAME: ${{ secrets.CAT_APP_NAME }}
+          CAT_APP_BUNDLE_ID: ${{ secrets.CAT_APP_BUNDLE_ID }}
+          CAT_APP_TEAM_ID: ${{ secrets.CAT_APP_TEAM_ID }}
+          CAT_APP_API_ID: ${{ secrets.CAT_APP_API_ID }}
+          CAT_APP_API_HASH: ${{ secrets.CAT_APP_API_HASH }}
+          CAT_APP_URL_SCHEME: ${{ secrets.CAT_APP_URL_SCHEME }}
+          CAT_APP_APPSTORE_ID: ${{ secrets.CAT_APP_APPSTORE_ID }}
+          CAT_APP_LOGO_FILE: config/logo.png
+          CAT_LOCALIZATION_STRINGS_FILE: config/fa.strings
+          CAT_DEFAULT_LANGUAGE: fa
+          CAT_DEFAULT_DIRECTION: rtl
           CAT_ASSETS_TOKEN: ${{ secrets.CAT_ASSETS_TOKEN }}
-          CAT_ASSETS_REPO: ${{ vars.CAT_ASSETS_REPO }}
-          CAT_ASSETS_ID: ${{ vars.CAT_ASSETS_ID }}
-          CAT_ASSETS_SHA256: ${{ vars.CAT_ASSETS_SHA256 }}
+          CAT_ASSETS_REPO: ${{ secrets.CAT_ASSETS_REPO }}
+          CAT_ASSETS_ID: ${{ secrets.CAT_ASSETS_ID }}
+          CAT_ASSETS_SHA256: ${{ secrets.CAT_ASSETS_SHA256 }}
           CAT_PROFILES_B64: ${{ secrets.CAT_PROFILES_B64 }}
           CAT_P12_B64: ${{ secrets.CAT_P12_B64 }}
           CAT_P12_PASSWORD: ${{ secrets.CAT_P12_PASSWORD }}

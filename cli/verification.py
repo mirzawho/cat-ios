@@ -7,7 +7,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from .config import digest
+from .config import child_env, digest
 from .manifest import read_json, require, safe_path
 from .workspace import command
 
@@ -16,7 +16,7 @@ ARTIFACTS = ("Cat.ipa", "Cat.DSYMs.zip", "build.log", "patch-report.json")
 
 
 def profile(path):
-    result = subprocess.run(["security", "cms", "-D", "-i", str(path)], capture_output=True)
+    result = subprocess.run(["security", "cms", "-D", "-i", str(path)], capture_output=True, env=child_env())
     require(result.returncode == 0, "Invalid provisioning profile")
     return plistlib.loads(result.stdout)
 
@@ -27,11 +27,11 @@ def check_profile(data, bundle, team, mode):
     entitlements = data["Entitlements"]
     require(entitlements["application-identifier"] == f"{team}.{bundle}" and
             entitlements["com.apple.developer.team-identifier"] == team,
-            f"Profile identity mismatch: {bundle}")
+            "Profile identity mismatch")
     require(data["ExpirationDate"] > datetime.utcnow() and data.get("ProvisionedDevices"),
-            f"Expected an unexpired registered-device profile: {bundle}")
+            "Expected an unexpired registered-device profile")
     require(entitlements.get("get-task-allow", False) == (mode == "development"),
-            f"Profile type mismatch: {bundle}")
+            "Profile type mismatch")
     return entitlements
 
 
@@ -46,17 +46,16 @@ def check_profiles(signing, app, mode):
     for suffix in ("", *("." + name for name in EXTENSIONS)):
         identifier = bundle + suffix
         key = f"{team}.{identifier}"
-        require(key in profiles, f"Missing provisioning profile: {identifier}")
+        require(key in profiles, f"Missing provisioning profile for {suffix or 'main app'}")
         entitlements = check_profile(profiles[key], identifier, team, mode)
         require(f"group.{bundle}" in entitlements.get("com.apple.security.application-groups", []),
-                f"Missing App Group in {identifier}")
+                f"Missing App Group in {suffix or 'main app'}")
         if not suffix:
             require(entitlements.get("aps-environment") == ("development" if mode == "development" else "production"),
                     "Missing or incompatible APNs entitlement")
 
 
-def inspect_ipa(path, info):
-    app = info["configuration"]["app"]
+def inspect_ipa(path, info, app):
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         for item in archive.infolist():
@@ -87,7 +86,7 @@ def inspect_ipa(path, info):
                 localized = plistlib.loads(archive.read(name))
                 require(all(localized.get(k, app["name"]) == app["name"]
                             for k in ("CFBundleDisplayName", "CFBundleName")),
-                        f"Unexpected localized name: {name}")
+                        "Unexpected localized name")
         extensions = [name for name in names if re.fullmatch(re.escape(root) + r"PlugIns/[^/]+\.appex/Info.plist", name)]
         identifiers = [plistlib.loads(archive.read(n))["CFBundleIdentifier"] for n in extensions]
         require(sorted(identifiers) == sorted(app["bundle_id"] + "." + s for s in EXTENSIONS),
@@ -95,24 +94,23 @@ def inspect_ipa(path, info):
     return root
 
 
-def signature(path, root, info, expected_team=None):
+def signature(path, root, info, app):
     with tempfile.TemporaryDirectory() as directory:
         command(["ditto", "-x", "-k", str(path), directory])
-        app = Path(directory) / root
-        command(["codesign", "--verify", "--deep", "--strict", str(app)])
-        team = expected_team
-        for target in [app, *sorted((app / "PlugIns").glob("*.appex"))]:
+        bundle = Path(directory) / root
+        command(["codesign", "--verify", "--deep", "--strict", str(bundle)])
+        team = app["team_id"]
+        for target in [bundle, *sorted((bundle / "PlugIns").glob("*.appex"))]:
             identifier = plistlib.loads((target / "Info.plist").read_bytes())["CFBundleIdentifier"]
-            result = subprocess.run(["codesign", "-d", "--entitlements", "-", str(target)], capture_output=True)
+            result = subprocess.run(["codesign", "-d", "--entitlements", "-", str(target)],
+                                    capture_output=True, env=child_env())
             require(result.returncode == 0, "Cannot read signing entitlements")
             signed = plistlib.loads(result.stdout)
             current = signed["com.apple.developer.team-identifier"]
-            if team is None:
-                team = current
             require(current == team and signed["application-identifier"] == f"{team}.{identifier}",
                     "Signed team or application identifier mismatch")
             allowed = check_profile(profile(target / "embedded.mobileprovision"), identifier, team, info["mode"])
-            group = "group." + info["configuration"]["app"]["bundle_id"]
+            group = "group." + app["bundle_id"]
             require(signed.get("com.apple.security.application-groups") == [group] and
                     group in allowed.get("com.apple.security.application-groups", []), "Unexpected App Groups")
             require(signed.get("aps-environment") == allowed.get("aps-environment"), "APNs entitlement mismatch")
@@ -129,7 +127,7 @@ def checksums(folder, info):
     (folder / "checksums.sha256").write_text("".join(f"{h}  {n}\n" for n, h in hashes.items()))
 
 
-def verify(folder, data, run_id):
+def verify(folder, data, run_id, app):
     info = read_json(safe_path(folder, "build-info.json"))
     require(info["run_id"] == run_id and info["layer"] == data["layer"] and
             info["upstream"] == data["upstream"] and info["versions"] == data["versions"],
@@ -152,6 +150,6 @@ def verify(folder, data, run_id):
             all(entry["status"] == "applied" and entry["files"] for entry in report),
             "Incomplete patch report")
     path = folder / "Cat.ipa"
-    root = inspect_ipa(path, info)
-    signature(path, root, info)
+    root = inspect_ipa(path, info, app)
+    signature(path, root, info, app)
     return info
