@@ -3,13 +3,14 @@
 import json
 import subprocess
 
+from cli.config import child_env
 from cli.manifest import require
 
 
 def apply(edits, config, assets):
     logo = assets["logo_file"]
     info = subprocess.run(["sips", "-g", "format", "-g", "pixelWidth", "-g", "pixelHeight",
-                           "-g", "hasAlpha", str(logo)], capture_output=True, text=True)
+                           "-g", "hasAlpha", str(logo)], capture_output=True, text=True, env=child_env())
     require(info.returncode == 0 and all(x in info.stdout for x in
             ("format: png", "pixelWidth: 1024", "pixelHeight: 1024", "hasAlpha: no")),
             "Expected an opaque 1024 x 1024 PNG")

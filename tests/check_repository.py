@@ -18,8 +18,9 @@ def main():
             # The parent tracks a commit, not the files inside this directory.
             continue
         path = Path(name)
-        if (BLOCKED.search(name) or path.is_symlink() or
-                (name.startswith("config/") and name != "config/config.example.json") or
+        if (BLOCKED.search(name) or path.is_symlink() or name.startswith("config/") or
+                (name != ".env.example" and re.search(r"(^|/)(\.env[^/]*|config\.json)$|\.env(\.|$)", name)) or
+                path.suffix.lower() in (".cer", ".crt", ".pfx", ".der", ".session", ".jks", ".keystore") or
                 SECRET.search(path.read_bytes())):
             raise SystemExit(f"Forbidden tracked material: {name}")
     for directory in Path("patchs").iterdir():

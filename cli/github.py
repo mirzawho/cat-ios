@@ -3,7 +3,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import workspace, verification
+from . import config, workspace, verification
 from .manifest import ROOT, matches, require, safe_path
 
 WORKFLOW = "ipa.yml"
@@ -19,13 +19,14 @@ def repo():
     return slug
 
 
-def download(data, slug, run_id, head=None, selection=None, number=None, mode=None):
+def download(data, slug, run_id, head=None, selection=None, number=None, mode=None, env_file=None):
     require(matches(run_id, "[1-9][0-9]*"), "Expected numeric GitHub run ID")
     run = json.loads(gh("api", f"repos/{slug}/actions/runs/{run_id}"))
     require(str(run["id"]) == run_id and run["event"] == "workflow_dispatch" and
             run["path"].split("@")[0] == ".github/workflows/" + WORKFLOW and
             run["conclusion"] == "success", "Expected successful IPA workflow dispatch")
     require(head is None or run["head_sha"] == head, "Run checked out the wrong infrastructure revision")
+    identity = config.identity(env_file)
     folder = safe_path(ROOT, f"build/{data['layer']}/{run_id}")
     require(not folder.exists(), "Run already exists locally")
     folder.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -33,7 +34,7 @@ def download(data, slug, run_id, head=None, selection=None, number=None, mode=No
         stage = Path(tmp)
         gh("run", "download", run_id, "--repo", slug, "--name",
            f"cat-{data['layer']}-{run_id}", "--dir", str(stage))
-        info = verification.verify(stage, data, run_id)
+        info = verification.verify(stage, data, run_id, identity)
         require(info["infrastructure_commit"] == run["head_sha"] and
                 (selection is None or info["patches"] == selection) and
                 (number is None or info["build_number"] == number) and
@@ -42,10 +43,11 @@ def download(data, slug, run_id, head=None, selection=None, number=None, mode=No
     return folder
 
 
-def dispatch(data, steps, number, mode, runner):
+def dispatch(data, steps, number, mode, runner, env_file=None):
     slug = repo()
     metadata = json.loads(gh("api", f"repos/{slug}"))
     require(metadata["private"], "Signed IPA artifacts require a private repository")
+    config.identity(env_file)
     branch = metadata["default_branch"]
     head = workspace.git(ROOT, "rev-parse", "HEAD")
     require(not workspace.git(ROOT, "status", "--porcelain"), "Commit changes before dispatch")
@@ -64,4 +66,4 @@ def dispatch(data, steps, number, mode, runner):
     require(re.fullmatch(r"[1-9][0-9]*", run_id), "Invalid workflow run ID")
     print(f"https://github.com/{slug}/actions/runs/{run_id}", flush=True)
     gh("run", "watch", run_id, "--repo", slug, "--exit-status", "--interval", "30")
-    return download(data, slug, run_id, head, selection, number, mode)
+    return download(data, slug, run_id, head, selection, number, mode, env_file)
